@@ -396,23 +396,46 @@ def render(DS):
     k[3].metric("Cars that got cheaper", f"{cut:,}", f"{rise:,} got more expensive",
                 delta_color="off")
 
-    # ads online per week, by make or by car (from the daily grid, after the filters) - always shown
-    wk_by = st.radio("Count by", ["Make", "Model", "Car"], horizontal=True, key=f"{K}_wk_by")
-    grp = {"Make": "make", "Model": "model", "Car": "car"}[wk_by]
+    # ads online per week, by make, make + model, or individual car
+    wk_by = st.radio(
+        "Show weekly ads by",
+        ["Make", "Make + Model", "Car"],
+        horizontal=True,
+        key=f"{K}_wk_by"
+    )
     wdf = daily.assign(week=daily["day"].dt.to_period("W").dt.start_time)
-    pv = wdf.groupby([grp, "week"])["_key"].nunique().unstack("week", fill_value=0)
+
+    # Keep Make and Model as separate columns so identical model names
+    # from different manufacturers are never combined.
+    group_cols = {
+        "Make": ["make"],
+        "Make + Model": ["make", "model"],
+        "Car": ["car"]
+    }[wk_by]
+
+    pv = wdf.groupby(group_cols + ["week"])["_key"].nunique().unstack("week", fill_value=0)
     if len(pv.columns):
         pv = pv.sort_values(pv.columns[-1], ascending=False)
         weeks = list(pv.columns)
         pv.columns = [f"{c:%d %b}" for c in weeks]
         if len(weeks) >= 2:
             pv["change"] = pv.iloc[:, -1] - pv.iloc[:, -2]
-        pv = pv.reset_index().rename(columns={grp: wk_by})
-        st.subheader(f"📅 Ads online per week, by {wk_by.lower()}")
-        st.dataframe(pv, hide_index=True, width="stretch", height=420,
-                     column_config={
-                         "change": st.column_config.NumberColumn(
-                             "Change (last vs previous week)", format="%+d")})
+        pv = pv.reset_index()
+        st.subheader(f"📅 Ads online per week — {wk_by}")
+        st.dataframe(
+            pv,
+            hide_index=True,
+            width="stretch",
+            height=420,
+            column_config={
+                "make": "Make",
+                "model": "Model",
+                "car": "Car",
+                "change": st.column_config.NumberColumn(
+                    "Change (last vs previous week)", format="%+d"
+                )
+            }
+        )
         st.caption("The latest week is up to today, so its count can still change.")
 
     rate_cur = CUR if CUR != "USD" else next(c for c in DS["currencies"] if c != "USD")
