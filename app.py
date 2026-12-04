@@ -206,7 +206,7 @@ def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloa
     grid["day"] = grid["day"] + pd.to_timedelta(grid.groupby("_key").cumcount(), unit="D")
     daily = grid.merge(h, how="left")
     daily["price"] = daily.groupby("_key")["price"].ffill()
-    daily = daily.merge(df[["_key", "car", "make", "seller_name"]], on="_key")
+    daily = daily.merge(df[["_key", "car", "make", "model", "seller_name"]], on="_key")
     return df, daily, rates, source
 
 
@@ -397,8 +397,8 @@ def render(DS):
                 delta_color="off")
 
     # ads online per week, by make or by car (from the daily grid, after the filters) - always shown
-    wk_by = st.radio("Count by", ["Make", "Car"], horizontal=True, key=f"{K}_wk_by")
-    grp = "make" if wk_by == "Make" else "car"
+    wk_by = st.radio("Count by", ["Make", "Model", "Car"], horizontal=True, key=f"{K}_wk_by")
+    grp = {"Make": "make", "Model": "model", "Car": "car"}[wk_by]
     wdf = daily.assign(week=daily["day"].dt.to_period("W").dt.start_time)
     pv = wdf.groupby([grp, "week"])["_key"].nunique().unstack("week", fill_value=0)
     if len(pv.columns):
