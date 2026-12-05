@@ -116,6 +116,66 @@ def open_book(src):
         return pd.ExcelFile(data)
 
 
+def _header_key(value):
+    """Normalize a spreadsheet header so naming variants can be recognized."""
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def _looks_like_clean_name_header(value):
+    key = _header_key(value)
+    has_clean_marker = any(tag in key for tag in (
+        "clean", "normalized", "standardized", "canonical", "final", "std"
+    ))
+    has_vehicle_name = any(name in key for name in ("make", "model"))
+    return has_clean_marker and has_vehicle_name
+
+
+def _find_clean_name_column(frame, field):
+    """Find a cleaned Make/Model column, allowing common header variants."""
+    aliases = {
+        "make": (
+            "makeclean", "cleanmake", "makecleaned", "cleanedmake",
+            "makenormalized", "normalizedmake", "makestandardized",
+            "standardizedmake", "makecanonical", "canonicalmake",
+            "makefinal", "finalmake", "makestd", "stdmake"
+        ),
+        "model": (
+            "modelclean", "cleanmodel", "modelcleaned", "cleanedmodel",
+            "modelnormalized", "normalizedmodel", "modelstandardized",
+            "standardizedmodel", "modelcanonical", "canonicalmodel",
+            "modelfinal", "finalmodel", "modelstd", "stdmodel"
+        ),
+    }
+    normalized = {_header_key(col): col for col in frame.columns}
+    for alias in aliases[field]:
+        if alias in normalized:
+            return normalized[alias]
+    for col in frame.columns:
+        key = _header_key(col)
+        if field in key and any(tag in key for tag in (
+            "clean", "normalized", "standardized", "canonical", "final", "std"
+        )):
+            return col
+    return None
+
+
+def _apply_clean_vehicle_names(frame):
+    """Use cleaned Make/Model when present; retain raw values as fallback."""
+    for field in ("make", "model"):
+        raw = frame[field] if field in frame.columns else pd.Series("", index=frame.index)
+        raw = raw.fillna("").astype(str).str.strip()
+        clean_col = _find_clean_name_column(frame, field)
+        if clean_col:
+            clean = frame[clean_col].fillna("").astype(str).str.strip()
+            valid = ~clean.str.lower().isin(("", "nan", "none", "null"))
+            frame[f"{field}_raw"] = raw
+            frame[field] = clean.where(valid, raw)
+        else:
+            # Keep a readable fallback if the workbook has no explicit clean column.
+            frame[field] = raw.str.title()
+    return frame
+
+
 LUX_COLS = {"source", "listing_id", "url", "make", "model", "year", "seller_name", "country",
             "price_usd", "price_aed", "price_cad", "status", "first_seen_at", "last_seen_at",
             "removed_at", "description", "trim", "mileage_km", "image_1"}
@@ -151,7 +211,10 @@ def read_dubicars(xl):
 
 
 def read_luxury(xl):
-    df = read_sheet(xl, "listings", LUX_COLS)
+    # Read the standard dashboard fields plus any Make/Model clean columns found in the sheet.
+    listing_headers = pd.read_excel(xl, "listings", nrows=0).columns
+    clean_name_cols = {c for c in listing_headers if _looks_like_clean_name_header(c)}
+    df = read_sheet(xl, "listings", LUX_COLS | clean_name_cols)
     hist = read_sheet(xl, "price_history", LUX_HIST_COLS)
     df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
     usd = _num(df["price_usd"])
@@ -173,7 +236,7 @@ def read_luxury(xl):
     return df, h, rates, src
 
 
-CACHE_VERSION = 2      # bump when the loaded columns change, so old cached data is not reused
+CACHE_VERSION = 3      # cleaned Make/Model fields are now preferred
 
 
 @st.cache_data(show_spinner="Loading...")
@@ -184,10 +247,10 @@ def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloa
     for c in ["first_seen_at", "last_seen_at"]:
         df[c] = pd.to_datetime(col(c), errors="coerce")
     df["year"] = _num(col("year"))
-    for c in ["make", "model", "seller_name"]:
-        df[c] = col(c, "").fillna("").astype(str).str.strip()
-    df["car"] = (df["make"].str.title() + " " + df["model"].str.title() + " "
-                 + df["year"].astype("Int64").astype(str)).str.strip()
+    df["seller_name"] = col("seller_name", "").fillna("").astype(str).str.strip()
+    df = _apply_clean_vehicle_names(df)
+    df["car"] = (df["make"] + " " + df["model"] + " "
+                 + df["year"].astype("Int64").astype(str)).str.replace(r"\s+", " ", regex=True).str.strip()
     hist = hist.dropna(subset=["checked_at", "price"])
     hist = hist[hist["price"] > 0]
 
@@ -250,7 +313,7 @@ def render(DS):
     sb = st.sidebar
     K = DS["kind"]
     sb.markdown("### Filters")
-    df["model_t"] = df["model"].str.title()
+    df["model_t"] = df["model"].fillna("").astype(str).str.strip()
     markets = sorted(m for m in df["market"].dropna().unique() if m)
     sites = sorted(x for x in df["site"].dropna().unique() if x)
     statuses = sorted(df["ad_status"].dropna().unique(),
@@ -277,15 +340,17 @@ def render(DS):
         if len(sites) > 1 else []
     pick_market = sb.multiselect("Market", markets, key=f"{K}_market", placeholder="All markets") \
         if len(markets) > 1 and len(sites) < 2 else []
-    # make -> model (only models of the chosen makes) -> year
+    # Make -> Model: both filters use the cleaned vehicle names when available.
     sub = df[df["site"].isin(pick_site)] if pick_site else df
     sub = sub[sub["market"].isin(pick_market)] if pick_market else sub
-    makes = sorted(m for m in sub["make"].unique() if m)
-    pick = sb.multiselect("Make", makes, key=f"{K}_make", placeholder="All makes")
+    makes = sorted(m for m in sub["make"].dropna().unique() if str(m).strip())
+    pick = sb.multiselect("Make", makes, key=f"{K}_make", placeholder="All makes",
+                          help="Uses the cleaned Make name from the listings file when available.")
     if pick:
         sub = sub[sub["make"].isin(pick)]
-    models = sorted(m for m in sub["model_t"].unique() if m)
-    pick_model = sb.multiselect("Model", models, key=f"{K}_model", placeholder="All models")
+    models = sorted(m for m in sub["model_t"].dropna().unique() if str(m).strip())
+    pick_model = sb.multiselect("Model", models, key=f"{K}_model", placeholder="All models",
+                                help="Models are narrowed to the selected Make above.")
     if pick_model:
         sub = sub[sub["model_t"].isin(pick_model)]
     years = sorted(int(y) for y in sub["year"].dropna().unique())
@@ -487,7 +552,7 @@ def render(DS):
             res = res.sort_values(["ad_status", "last_seen_at"], ascending=[True, False])
             n_live = int((res["ad_status"] == "Active").sum())
             st.caption(f"**{len(res):,}** car(s) mention “{q.strip()}” · {n_live:,} still for sale")
-            cols = [c for c in ["image_1", "site", "car", "trim", "seller_name", "price", "mileage_km",
+            cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "seller_name", "price", "mileage_km",
                                 "ad_status", "found", "url"] if c in res.columns
                     and not (c == "site" and len(sites) < 2)]
             st.dataframe(res[cols].head(500), hide_index=True, width="stretch", height=380,
@@ -578,12 +643,14 @@ def render(DS):
     if "days_online" not in cars.columns:
         cars["days_online"] = (cars["last_seen_at"] - cars["first_seen_at"]).dt.days
     MAX_ROWS = 3000
-    list_cols = [c for c in ["image_1", "site", "car", "trim", "mileage_km", "price", "seller_name",
+    list_cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "mileage_km", "price", "seller_name",
                              "city", "market", "ad_status", "price_flag", "first_seen_at", "days_online", "url"]
                  if c in cars.columns and not (c in ("market", "site") and len(sites) < 2)]
     table_cfg = {
         "image_1": st.column_config.ImageColumn("Photo", width="small"),
-        "car": "Car", "trim": "Trim", "seller_name": "Dealer", "city": "City",
+        "make": "Make", "model": "Model",
+        "year": st.column_config.NumberColumn("Year", format="%d"),
+        "trim": "Trim", "seller_name": "Dealer", "city": "City",
         "market": "Market", "ad_status": "Status", "site": "Site",
         "price_flag": "Price change",
         "mileage_km": st.column_config.NumberColumn("km", format="%d"),
@@ -627,7 +694,8 @@ def render(DS):
                 p = car.get("price")
                 st.markdown(f"**{money(p) if pd.notna(p) else 'Price on request'}** · "
                             f"{car.get('ad_status', '')}")
-                facts = [("Year", "year"), ("Condition", "condition"), ("km", "mileage_km"),
+                facts = [("Make", "make"), ("Model", "model"), ("Year", "year"),
+                         ("Condition", "condition"), ("km", "mileage_km"),
                          ("Specs", "regional_specs"), ("Body", "body_type"), ("Fuel", "fuel_type"),
                          ("Gearbox", "transmission"), ("Drive", "drivetrain"),
                          ("Engine", "engine_band"), ("Cylinders", "cylinders"),
