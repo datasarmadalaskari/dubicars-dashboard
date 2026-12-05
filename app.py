@@ -160,19 +160,34 @@ def _find_clean_name_column(frame, field):
 
 
 def _apply_clean_vehicle_names(frame):
-    """Use cleaned Make/Model when present; retain raw values as fallback."""
+    """Use the workbook's cleaned Make/Model fields when present."""
     for field in ("make", "model"):
         raw = frame[field] if field in frame.columns else pd.Series("", index=frame.index)
         raw = raw.fillna("").astype(str).str.strip()
         clean_col = _find_clean_name_column(frame, field)
         if clean_col:
-            clean = frame[clean_col].fillna("").astype(str).str.strip()
+            clean_values = frame[clean_col]
+            # Avoid displaying numeric model names as e.g. 5.0.
+            def clean_value(value):
+                if pd.isna(value):
+                    return ""
+                if isinstance(value, (int, float)) and float(value).is_integer():
+                    return str(int(value))
+                return str(value).strip()
+            clean = clean_values.map(clean_value)
             valid = ~clean.str.lower().isin(("", "nan", "none", "null"))
             frame[f"{field}_raw"] = raw
             frame[field] = clean.where(valid, raw)
         else:
-            # Keep a readable fallback if the workbook has no explicit clean column.
+            # This workbook currently has Clean_Model but no Clean_Make.
             frame[field] = raw.str.title()
+
+    # DubiCars workbook uses the header "Trim" (capital T); the dashboard
+    # expects the normalized lowercase name "trim" for its table and details.
+    if "trim" not in frame.columns:
+        trim_col = next((c for c in frame.columns if _header_key(c) == "trim"), None)
+        if trim_col:
+            frame["trim"] = frame[trim_col]
     return frame
 
 
@@ -236,7 +251,7 @@ def read_luxury(xl):
     return df, h, rates, src
 
 
-CACHE_VERSION = 3      # cleaned Make/Model fields are now preferred
+CACHE_VERSION = 4      # use Clean_Model and normalize the Trim column
 
 
 @st.cache_data(show_spinner="Loading...")
