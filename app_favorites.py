@@ -296,7 +296,7 @@ FAV_USERS = [
     "ahmed@sarmadalaskari.com",
     "data@sarmadalaskari.com",
 ]
-FAV_SPREADSHEET_ID = "19NW_agVtp1hJnhXVbbM3TzKLoUPA1LkQ"
+FAV_SPREADSHEET_ID = "18eZecUvA3VdPOESzRlVCQ0Rh7msp4mbrA4zUXQzgtC8"
 FAV_WORKSHEET = "Favorites"
 FAV_HEADERS = ["user", "dataset", "listing_key", "car", "note", "added_at", "url"]
 
