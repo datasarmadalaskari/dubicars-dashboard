@@ -419,7 +419,7 @@ def render(DS):
     sb.markdown(f"### ⭐ Favourites ({len(fav_df)})")
     kept = sb.multiselect("Starred cars (untick to remove)", list(fav_label),
                           default=list(fav_label), format_func=lambda k: fav_label[k],
-                          key=f"{K}_favs_pick", placeholder="No favourites yet")
+                          key=f"{K}_favs_pick_{len(favs)}", placeholder="No favourites yet")
     new_favs = (favs - set(df["_key"])) | set(kept)   # keep favs whose ad is not in the file
     if new_favs != favs:
         save_favs(K, new_favs)
