@@ -74,8 +74,12 @@ def fetch_drive(link):
     m = re.search(r"/d/([\w-]{20,})", link) or re.search(r"id=([\w-]{20,})", link)
     fid = m.group(1) if m else link.strip()
     s = requests.Session()
-    r = s.get("https://drive.google.com/uc", params={"export": "download", "id": fid},
-              timeout=120)
+    if "docs.google.com/spreadsheets" in link:          # a Google Sheet: export it as xlsx
+        r = s.get(f"https://docs.google.com/spreadsheets/d/{fid}/export",
+                  params={"format": "xlsx"}, timeout=120)
+    else:
+        r = s.get("https://drive.google.com/uc", params={"export": "download", "id": fid},
+                  timeout=120)
     if r.content[:2] != b"PK":                         # Drive's "can't scan" page
         tok = re.search(r'name="confirm" value="([^"]+)"', r.text)
         uuid = re.search(r'name="uuid" value="([^"]+)"', r.text)
