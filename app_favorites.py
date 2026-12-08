@@ -831,6 +831,7 @@ def render(DS):
                         st.rerun()
                     except Exception as e:
                         st.error(f"Couldn't update favourite ({type(e).__name__}): {e!r}")
+                        st.exception(e)
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
                 p = car.get("price")
