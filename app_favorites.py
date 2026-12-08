@@ -830,7 +830,7 @@ def render(DS):
                         save_fav(fav_user, K, car, add=not is_fav)
                         st.rerun()
                     except Exception as e:
-                        st.error(f"Couldn't update favourite: {e}")
+                        st.error(f"Couldn't update favourite ({type(e).__name__}): {e!r}")
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
                 p = car.get("price")
