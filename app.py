@@ -729,11 +729,6 @@ def render(DS):
 
     if sel:
         car = shown.iloc[sel[0]]
-        is_fav = car["_key"] in favs
-        if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
-                     key=f"{K}_togfav"):
-            save_favs(K, favs ^ {car["_key"]})
-            st.rerun()
         with st.container(border=True):
             imgs = [car.get(c) for c in ("image_1", "image_2", "image_3")]
             imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
@@ -749,6 +744,11 @@ def render(DS):
                 if isinstance(car.get("url"), str):
                     st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
             with t2:
+                is_fav = car["_key"] in favs
+                if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
+                             key=f"{K}_togfav"):
+                    save_favs(K, favs ^ {car["_key"]})
+                    st.rerun()
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
                 p = car.get("price")
