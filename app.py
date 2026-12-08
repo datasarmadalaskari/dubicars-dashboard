@@ -1,5 +1,6 @@
 import hmac
 import io
+import json
 import os
 import re
 
@@ -286,6 +287,30 @@ def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloa
     daily["price"] = daily.groupby("_key")["price"].ffill()
     daily = daily.merge(df[["_key", "car", "make", "model", "seller_name"]], on="_key")
     return df, daily, rates, source
+
+
+# ------------------------------------------------------------------ favourites
+FAV_FILE = os.path.join(HERE, "favourites.json")
+
+
+def load_favs(kind):
+    """set of listing keys starred in this dataset"""
+    try:
+        with open(FAV_FILE, encoding="utf-8") as f:
+            return set(json.load(f).get(kind, []))
+    except Exception:
+        return set()
+
+
+def save_favs(kind, keys):
+    try:
+        with open(FAV_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data[kind] = sorted(keys)
+    with open(FAV_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 # ------------------------------------------------------------------ one tab per dataset
@@ -653,7 +678,7 @@ def render(DS):
 
     # ------------------------------------------------------------------ car list + details
     st.divider()
-    st.subheader("🚘 Cars — click a row to see its details")
+    st.subheader("🚘 Cars — tick ⭐ to add to favourites")
     cars = df.sort_values(["last_seen_at", "first_seen_at"], ascending=False).copy()
     if "days_online" not in cars.columns:
         cars["days_online"] = (cars["last_seen_at"] - cars["first_seen_at"]).dt.days
@@ -674,18 +699,33 @@ def render(DS):
         "days_online": st.column_config.NumberColumn("Days online"),
         "url": st.column_config.LinkColumn("Ad", display_text="open")}
     shown = cars.head(MAX_ROWS).reset_index(drop=True)
-    try:
-        ev = st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
-                          column_config=table_cfg, on_select="rerun",
-                          selection_mode="single-row", key=f"{DS['kind']}_cars_table")
-        sel = ev.selection.rows if ev is not None else []
-    except TypeError:                                   # older Streamlit: no row clicks
-        st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
-                     column_config=table_cfg)
-        sel = []
+    favs = load_favs(K)
+    shown.insert(0, "⭐", shown["_key"].isin(favs))
+    edited = st.data_editor(
+        shown[["⭐", "_key"] + list_cols],
+        hide_index=True, width="stretch", height=420,
+        column_config={"⭐": st.column_config.CheckboxColumn("⭐", width="small", help="Add to favourites"),
+                       "_key": None,          # hidden helper column
+                       **table_cfg},
+        disabled=["_key"] + list_cols,         # only the star is editable
+        key=f"{K}_cars_editor",
+    )
+    new_favs = set(edited.loc[edited["⭐"], "_key"].astype(str))
+    if new_favs != favs:
+        save_favs(K, new_favs)
+        st.rerun()
     st.caption(f"{len(cars):,} car(s) with the filters above"
                + (f" - showing the latest {MAX_ROWS:,}" if len(cars) > MAX_ROWS else "")
-               + ". Click the box at the start of a row to open the car.")
+               + f". ⭐ {len(new_favs)} in favourites.")
+
+    # details: the table can't be clicked anymore, so pick the car from a list
+    sel = []
+    if len(shown):
+        pick_car = st.selectbox(
+            "Car details", options=range(len(shown)), index=None,
+            format_func=lambda i: f"{shown.at[i, 'car']} · {shown.at[i, 'seller_name']}",
+            placeholder="Pick a car to see its details", key=f"{K}_pick")
+        sel = [pick_car] if pick_car is not None else []
 
     if sel:
         car = shown.iloc[sel[0]]
