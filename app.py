@@ -289,28 +289,88 @@ def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloa
     return df, daily, rates, source
 
 
-# ------------------------------------------------------------------ favourites
-FAV_FILE = os.path.join(HERE, "favourites.json")
+# ------------------------------------------------------------------ favourites (shared Google Sheet)
+FAV_USERS = [
+    "sarmad@sarmadalaskari.com",
+    "itsleito@gmail.com",
+    "ahmed@sarmadalaskari.com",
+    "data@sarmadalaskari.com",
+]
+FAV_SPREADSHEET_ID = "19NW_agVtp1hJnhXVbbM3TzKLoUPA1LkQ"
+FAV_WORKSHEET = "Favorites"
+FAV_HEADERS = ["user", "dataset", "listing_key", "car", "note", "added_at", "url"]
 
 
-def load_favs(kind):
-    """set of listing keys starred in this dataset"""
+def fav_worksheet():
+    """Connect to the shared Google Sheet using a Streamlit service account."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    info = dict(st.secrets["gcp_service_account"])
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    credentials = Credentials.from_service_account_info(info, scopes=scopes)
+    client = gspread.authorize(credentials)
+    spreadsheet = client.open_by_key(FAV_SPREADSHEET_ID)
     try:
-        with open(FAV_FILE, encoding="utf-8") as f:
-            return set(json.load(f).get(kind, []))
-    except Exception:
-        return set()
+        ws = spreadsheet.worksheet(FAV_WORKSHEET)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=FAV_WORKSHEET, rows=1000, cols=len(FAV_HEADERS))
+    if not ws.get_all_values():
+        ws.append_row(FAV_HEADERS)
+    return ws
 
 
-def save_favs(kind, keys):
-    try:
-        with open(FAV_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
-    data[kind] = sorted(keys)
-    with open(FAV_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+@st.cache_data(ttl=20, show_spinner=False)
+def load_favs(user, kind):
+    """Return the listing keys saved by this user in this dataset."""
+    ws = fav_worksheet()
+    rows = ws.get_all_records()
+    return {
+        str(row.get("listing_key", "")).strip()
+        for row in rows
+        if str(row.get("user", "")).strip().lower() == user.lower()
+        and str(row.get("dataset", "")).strip() == kind
+        and str(row.get("listing_key", "")).strip()
+    }
+
+
+def save_fav(user, kind, car, add=True):
+    """Add or remove one user's favourite from the shared Google Sheet."""
+    ws = fav_worksheet()
+    values = ws.get_all_values()
+    if not values:
+        ws.append_row(FAV_HEADERS)
+        values = [FAV_HEADERS]
+    headers = values[0]
+    col = {name: headers.index(name) for name in FAV_HEADERS if name in headers}
+    if len(col) != len(FAV_HEADERS):
+        raise RuntimeError("Favorites tab headers do not match the required columns.")
+
+    key = str(car.get("_key", ""))
+    matches = []
+    for row_number, row in enumerate(values[1:], start=2):
+        cell = lambda name: row[col[name]] if len(row) > col[name] else ""
+        if (cell("user").strip().lower() == user.lower()
+                and cell("dataset").strip() == kind
+                and cell("listing_key").strip() == key):
+            matches.append(row_number)
+
+    if add:
+        if not matches:
+            ws.append_row([
+                user, kind, key, str(car.get("car", "")),
+                str(car.get("note", "") or ""),
+                pd.Timestamp.now(tz="Asia/Amman").isoformat(),
+                str(car.get("url", "") or ""),
+            ], value_input_option="USER_ENTERED")
+    else:
+        for row_number in reversed(matches):
+            ws.delete_rows(row_number)
+
+    load_favs.clear()
 
 
 # ------------------------------------------------------------------ one tab per dataset
@@ -411,19 +471,34 @@ def render(DS):
         st.rerun()
 
     # ------------------------------------------------------------------ favourites (sidebar)
-    favs = load_favs(K)
+    fav_user = st.session_state["fav_user"]
+    try:
+        favs = load_favs(fav_user, K)
+    except Exception as e:
+        st.error(f"Couldn't connect to the Favorites Google Sheet: {e}")
+        st.info("Check the Google Sheets service-account setup in Streamlit Secrets and share the sheet with the service-account email.")
+        return
     fav_df = df[df["_key"].isin(favs)]
     fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
                          + " · " + fav_df["ad_status"]))
     sb.divider()
-    sb.markdown(f"### ⭐ Favourites ({len(fav_df)})")
-    kept = sb.multiselect("Starred cars (untick to remove)", list(fav_label),
-                          default=list(fav_label), format_func=lambda k: fav_label[k],
-                          key=f"{K}_favs_pick_{len(favs)}", placeholder="No favourites yet")
-    new_favs = (favs - set(df["_key"])) | set(kept)
-    if new_favs != favs:
-        save_favs(K, new_favs)
-        st.rerun()
+    sb.markdown(f"### ⭐ Favourites for {fav_user} ({len(fav_df)})")
+    if fav_label:
+        remove_key = sb.selectbox(
+            "Choose a favourite to remove",
+            options=[""] + list(fav_label),
+            format_func=lambda key: "Select a car..." if not key else fav_label[key],
+            key=f"{K}_{fav_user}_remove_fav",
+        )
+        if remove_key and sb.button("Remove selected favourite", key=f"{K}_{fav_user}_remove_btn"):
+            try:
+                car_row = df[df["_key"] == remove_key].iloc[0]
+                save_fav(fav_user, K, car_row, add=False)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Couldn't remove favourite: {e}")
+    else:
+        sb.caption("No favourites saved for this user in this dataset yet.")
 
     # prices are stored in USD -> show in the chosen currency
     FX = RATES.get(CUR, 1.0)
@@ -746,9 +821,12 @@ def render(DS):
             with t2:
                 is_fav = car["_key"] in favs
                 if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
-                             key=f"{K}_togfav"):
-                    save_favs(K, favs ^ {car["_key"]})
-                    st.rerun()
+                             key=f"{K}_{fav_user}_togfav"):
+                    try:
+                        save_fav(fav_user, K, car, add=not is_fav)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Couldn't update favourite: {e}")
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
                 p = car.get("price")
@@ -872,5 +950,8 @@ def render(DS):
 
 # which dataset: picked at the top of the side panel (its filters show under it)
 choice = st.sidebar.radio("Dashboard", list(DATASETS), key="dataset")
+st.sidebar.divider()
+st.sidebar.markdown("### 👤 Favourite user")
+st.sidebar.selectbox("Choose your email", FAV_USERS, key="fav_user")
 st.sidebar.divider()
 render(DATASETS[choice])
