@@ -42,6 +42,10 @@ def secret(name):
 # ------------------------------------------------------------------ password
 def login_gate():
     """Google login. Returns the email if it is on the allowed list, else None."""
+    if "auth" not in st.secrets:
+        st.error("Google login is not set up yet: add the [auth] section to the app Secrets "
+                 "(and make sure Streamlit is 1.42 or newer in requirements.txt).")
+        return None
     if not st.user.is_logged_in:
         st.subheader("🔒 Car market dashboard")
         st.button("Log in with Google", on_click=st.login)
