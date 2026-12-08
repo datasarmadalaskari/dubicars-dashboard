@@ -4,3 +4,5 @@ plotly
 openpyxl
 requests
 python-calamine
+gspread
+google-auth
