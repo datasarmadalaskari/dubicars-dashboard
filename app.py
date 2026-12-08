@@ -410,6 +410,21 @@ def render(DS):
         st.cache_data.clear()
         st.rerun()
 
+    # ------------------------------------------------------------------ favourites (sidebar)
+    favs = load_favs(K)
+    fav_df = df[df["_key"].isin(favs)]
+    fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
+                         + " · " + fav_df["ad_status"]))
+    sb.divider()
+    sb.markdown(f"### ⭐ Favourites ({len(fav_df)})")
+    kept = sb.multiselect("Starred cars (untick to remove)", list(fav_label),
+                          default=list(fav_label), format_func=lambda k: fav_label[k],
+                          key=f"{K}_favs_pick", placeholder="No favourites yet")
+    new_favs = (favs - set(df["_key"])) | set(kept)   # keep favs whose ad is not in the file
+    if new_favs != favs:
+        save_favs(K, new_favs)
+        st.rerun()
+
     # prices are stored in USD -> show in the chosen currency
     FX = RATES.get(CUR, 1.0)
     df = df.assign(price=df["price"] * FX)
@@ -678,7 +693,7 @@ def render(DS):
 
     # ------------------------------------------------------------------ car list + details
     st.divider()
-    st.subheader("🚘 Cars — tick ⭐ to add to favourites")
+    st.subheader("🚘 Cars — click a row to see its details")
     cars = df.sort_values(["last_seen_at", "first_seen_at"], ascending=False).copy()
     if "days_online" not in cars.columns:
         cars["days_online"] = (cars["last_seen_at"] - cars["first_seen_at"]).dt.days
@@ -699,36 +714,26 @@ def render(DS):
         "days_online": st.column_config.NumberColumn("Days online"),
         "url": st.column_config.LinkColumn("Ad", display_text="open")}
     shown = cars.head(MAX_ROWS).reset_index(drop=True)
-    favs = load_favs(K)
-    shown.insert(0, "⭐", shown["_key"].isin(favs))
-    edited = st.data_editor(
-        shown[["⭐", "_key"] + list_cols],
-        hide_index=True, width="stretch", height=420,
-        column_config={"⭐": st.column_config.CheckboxColumn("⭐", width="small", help="Add to favourites"),
-                       "_key": None,          # hidden helper column
-                       **table_cfg},
-        disabled=["_key"] + list_cols,         # only the star is editable
-        key=f"{K}_cars_editor",
-    )
-    new_favs = set(edited.loc[edited["⭐"], "_key"].astype(str))
-    if new_favs != favs:
-        save_favs(K, new_favs)
-        st.rerun()
+    try:
+        ev = st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
+                          column_config=table_cfg, on_select="rerun",
+                          selection_mode="single-row", key=f"{DS['kind']}_cars_table")
+        sel = ev.selection.rows if ev is not None else []
+    except TypeError:                                   # older Streamlit: no row clicks
+        st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
+                     column_config=table_cfg)
+        sel = []
     st.caption(f"{len(cars):,} car(s) with the filters above"
                + (f" - showing the latest {MAX_ROWS:,}" if len(cars) > MAX_ROWS else "")
-               + f". ⭐ {len(new_favs)} in favourites.")
-
-    # details: the table can't be clicked anymore, so pick the car from a list
-    sel = []
-    if len(shown):
-        pick_car = st.selectbox(
-            "Car details", options=range(len(shown)), index=None,
-            format_func=lambda i: f"{shown.at[i, 'car']} · {shown.at[i, 'seller_name']}",
-            placeholder="Pick a car to see its details", key=f"{K}_pick")
-        sel = [pick_car] if pick_car is not None else []
+               + ". Click the box at the start of a row to open the car.")
 
     if sel:
         car = shown.iloc[sel[0]]
+        is_fav = car["_key"] in favs
+        if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
+                     key=f"{K}_togfav"):
+            save_favs(K, favs ^ {car["_key"]})
+            st.rerun()
         with st.container(border=True):
             imgs = [car.get(c) for c in ("image_1", "image_2", "image_3")]
             imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
