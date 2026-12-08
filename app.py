@@ -41,22 +41,20 @@ def secret(name):
 
 # ------------------------------------------------------------------ password
 def login_gate():
-    """Google login. Returns the email if it is on the allowed list, else None."""
-    if "auth" not in st.secrets:
-        st.error("Google login is not set up yet: add the [auth] section to the app Secrets "
-                 "(and make sure Streamlit is 1.42 or newer in requirements.txt).")
-        return None
-    if not st.user.is_logged_in:
-        st.subheader("🔒 Car market dashboard")
-        st.button("Log in with Google", on_click=st.login)
-        return None
-    email = (st.user.email or "").lower()
-    allowed = {e.lower() for e in st.secrets.get("allowed_emails", [])}
-    if email not in allowed:
-        st.error(f"{email} is not allowed to open this dashboard.")
-        st.button("Log out", on_click=st.logout)
-        return None
-    return email
+    """Email + password login, passwords kept in the app Secrets [users]. Returns the email or None."""
+    if st.session_state.get("user"):
+        return st.session_state["user"]
+    st.subheader("🔒 Car market dashboard")
+    with st.form("login"):
+        email = st.text_input("Email").strip().lower()
+        pw = st.text_input("Password", type="password")
+        if st.form_submit_button("Open"):
+            users = {k.lower(): str(v) for k, v in st.secrets.get("users", {}).items()}
+            if email in users and hmac.compare_digest(pw, users[email]):
+                st.session_state["user"] = email
+                st.rerun()
+            st.error("Wrong email or password")
+    return None
 
 
 USER = login_gate()
@@ -938,7 +936,7 @@ def render(DS):
 
 # which dataset: picked at the top of the side panel (its filters show under it)
 st.sidebar.caption(f"Signed in as {USER}")
-st.sidebar.button("Log out", on_click=st.logout, key="logout")
+st.sidebar.button("Log out", on_click=lambda: st.session_state.pop("user", None), key="logout")
 ADMINS = {e.lower() for e in st.secrets.get("admins", [])}
 view = "Dashboard"
 if USER in ADMINS:
