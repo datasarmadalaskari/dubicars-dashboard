@@ -40,26 +40,11 @@ def secret(name):
 
 
 # ------------------------------------------------------------------ password
-def login_gate():
-    """Email + password login, passwords kept in the app Secrets [users]. Returns the email or None."""
-    if st.session_state.get("user"):
-        return st.session_state["user"]
-    st.subheader("🔒 Car market dashboard")
-    with st.form("login"):
-        email = st.text_input("Email").strip().lower()
-        pw = st.text_input("Password", type="password")
-        if st.form_submit_button("Open"):
-            users = {k.lower(): str(v) for k, v in st.secrets.get("users", {}).items()}
-            if email in users and hmac.compare_digest(pw, users[email]):
-                st.session_state["user"] = email
-                st.rerun()
-            st.error("Wrong email or password")
-    return None
-
-
-USER = login_gate()
-if not USER:
-    st.stop()
+# no login: each person picks their email in the sidebar
+PEOPLE = ["itsleito@gmail.com", "sarmad@sarmadalaskari.com",
+          "ahmed@sarmadalaskari.com", "data@sarmadalaskari.com"]
+ADMINS = {"itsleito@gmail.com", "data@sarmadalaskari.com"}      # see the "All favourites" tab
+USER = st.sidebar.selectbox("Who are you?", PEOPLE, key="who")
 
 
 # ------------------------------------------------------------------ exchange rate
@@ -935,9 +920,6 @@ def render(DS):
 
 
 # which dataset: picked at the top of the side panel (its filters show under it)
-st.sidebar.caption(f"Signed in as {USER}")
-st.sidebar.button("Log out", on_click=lambda: st.session_state.pop("user", None), key="logout")
-ADMINS = {e.lower() for e in st.secrets.get("admins", [])}
 view = "Dashboard"
 if USER in ADMINS:
     view = st.sidebar.radio("View", ["Dashboard", "All favourites"], key="view")
