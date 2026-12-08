@@ -40,11 +40,23 @@ def secret(name):
 
 
 # ------------------------------------------------------------------ password
-# no login: each person picks their email in the sidebar
-PEOPLE = ["itsleito@gmail.com", "sarmad@sarmadalaskari.com",
-          "ahmed@sarmadalaskari.com", "data@sarmadalaskari.com"]
-ADMINS = {"itsleito@gmail.com", "data@sarmadalaskari.com"}      # see the "All favourites" tab
-USER = st.sidebar.selectbox("Who are you?", PEOPLE, key="who")
+def password_ok():
+    pw = secret("password")
+    if not pw or st.session_state.get("auth"):
+        return True
+    with st.form("login"):
+        st.subheader("🔒 Car market dashboard")
+        typed = st.text_input("Password", type="password")
+        if st.form_submit_button("Open"):
+            if hmac.compare_digest(typed, pw):
+                st.session_state["auth"] = True
+                st.rerun()
+            st.error("Wrong password")
+    return False
+
+
+if not password_ok():
+    st.stop()
 
 
 # ------------------------------------------------------------------ exchange rate
@@ -278,76 +290,27 @@ def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloa
 
 
 # ------------------------------------------------------------------ favourites
-FAV_HEADER = ["user", "dataset", "listing_key", "car", "note", "added_at", "url"]   # columns of the Google Sheet
+FAV_FILE = os.path.join(HERE, "favourites.json")
 
 
-@st.cache_resource
-def fav_ws():
-    import gspread
-    from google.oauth2.service_account import Credentials
-    creds = Credentials.from_service_account_info(
-        dict(st.secrets["gcp_service_account"]),
-        scopes=["https://www.googleapis.com/auth/spreadsheets"])
-    return gspread.authorize(creds).open_by_key(st.secrets["favs_sheet_id"]).sheet1
+def load_favs(kind):
+    """set of listing keys starred in this dataset"""
+    try:
+        with open(FAV_FILE, encoding="utf-8") as f:
+            return set(json.load(f).get(kind, []))
+    except Exception:
+        return set()
 
 
-def _fav_rows():
-    """[(sheet row number, record)] - row 1 is the header"""
-    values = fav_ws().get_all_values()
-    out = []
-    for i, row in enumerate(values[1:], start=2):
-        row = row + [""] * (len(FAV_HEADER) - len(row))
-        out.append((i, dict(zip(FAV_HEADER, row))))
-    return out
-
-
-def load_favs(user, kind):
-    """dict listing_key -> note, for this user and dataset"""
-    return {r["listing_key"]: r["note"] for _, r in _fav_rows()
-            if r["user"] == user and r["dataset"] == kind}
-
-
-def add_fav(user, kind, key, car="", note="", url=""):
-    from datetime import datetime
-    fav_ws().append_row([user, kind, key, car, note, datetime.now().strftime("%Y-%m-%d %H:%M"), url],
-                        value_input_option="RAW")
-
-
-def set_fav_note(user, kind, key, note):
-    for i, r in _fav_rows():
-        if r["user"] == user and r["dataset"] == kind and r["listing_key"] == key:
-            fav_ws().update_cell(i, FAV_HEADER.index("note") + 1, note)
-            return
-
-
-def remove_fav(user, kind, key):
-    ws = fav_ws()
-    for i, r in reversed(_fav_rows()):      # bottom-up so row numbers stay valid
-        if r["user"] == user and r["dataset"] == kind and r["listing_key"] == key:
-            ws.delete_rows(i)
-
-
-def all_favs_page():
-    """admin view: every user's favourites"""
-    st.title("👥 All favourites")
-    fav = pd.DataFrame([r for _, r in _fav_rows()], columns=FAV_HEADER)
-    if fav.empty:
-        st.info("No favourites yet.")
-        return
-    c1, c2 = st.columns(2)
-    pick_u = c1.multiselect("User", sorted(fav["user"].unique()), placeholder="All users")
-    pick_d = c2.multiselect("Dataset", sorted(fav["dataset"].unique()), placeholder="All datasets")
-    if pick_u:
-        fav = fav[fav["user"].isin(pick_u)]
-    if pick_d:
-        fav = fav[fav["dataset"].isin(pick_d)]
-    st.caption(f"{len(fav):,} favourite(s)")
-    st.dataframe(fav[["user", "dataset", "car", "note", "added_at", "url"]]
-                 .sort_values("added_at", ascending=False),
-                 hide_index=True, width="stretch", height=600,
-                 column_config={"user": "User", "dataset": "Dataset", "car": "Car",
-                                "note": "Why", "added_at": "Added",
-                                "url": st.column_config.LinkColumn("Ad", display_text="open")})
+def save_favs(kind, keys):
+    try:
+        with open(FAV_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data[kind] = sorted(keys)
+    with open(FAV_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 # ------------------------------------------------------------------ one tab per dataset
@@ -447,21 +410,20 @@ def render(DS):
         st.cache_data.clear()
         st.rerun()
 
-    # ------------------------------------------------------------------ my favourites (sidebar)
-    favs = load_favs(USER, K)                       # dict: listing_key -> note
-    fav_df = df[df["_key"].isin(list(favs))]
+    # ------------------------------------------------------------------ favourites (sidebar)
+    favs = load_favs(K)
+    fav_df = df[df["_key"].isin(favs)]
+    fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
+                         + " · " + fav_df["ad_status"]))
     sb.divider()
-    sb.markdown(f"### ⭐ My favourites ({len(fav_df)})")
-    for _, r in fav_df.iterrows():
-        ex = sb.expander(f"{r['car']} · {r['seller_name']}")
-        note = favs.get(r["_key"], "")
-        if note:
-            ex.write(f"💬 {note}")
-        else:
-            ex.caption("No note yet")
-        if ex.button("Remove", key=f"{K}_rm_{r['_key']}"):
-            remove_fav(USER, K, r["_key"])
-            st.rerun()
+    sb.markdown(f"### ⭐ Favourites ({len(fav_df)})")
+    kept = sb.multiselect("Starred cars (untick to remove)", list(fav_label),
+                          default=list(fav_label), format_func=lambda k: fav_label[k],
+                          key=f"{K}_favs_pick_{len(favs)}", placeholder="No favourites yet")
+    new_favs = (favs - set(df["_key"])) | set(kept)
+    if new_favs != favs:
+        save_favs(K, new_favs)
+        st.rerun()
 
     # prices are stored in USD -> show in the chosen currency
     FX = RATES.get(CUR, 1.0)
@@ -783,20 +745,9 @@ def render(DS):
                     st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
             with t2:
                 is_fav = car["_key"] in favs
-                note = st.text_area("Why I picked it", value=favs.get(car["_key"], ""),
-                                    key=f"{K}_note_{car['_key']}",
-                                    placeholder="e.g. good price, low km, nice dealer")
-                if is_fav:
-                    c_save, c_rm = st.columns(2)
-                    if c_save.button("💾 Save note", key=f"{K}_savenote"):
-                        set_fav_note(USER, K, car["_key"], note)
-                        st.rerun()
-                    if c_rm.button("Remove from favourites", key=f"{K}_togfav"):
-                        remove_fav(USER, K, car["_key"])
-                        st.rerun()
-                elif st.button("⭐ Add to favourites", key=f"{K}_togfav"):
-                    add_fav(USER, K, car["_key"], car=car["car"], note=note,
-                            url=car.get("url") if isinstance(car.get("url"), str) else "")
+                if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
+                             key=f"{K}_togfav"):
+                    save_favs(K, favs ^ {car["_key"]})
                     st.rerun()
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
@@ -920,13 +871,6 @@ def render(DS):
 
 
 # which dataset: picked at the top of the side panel (its filters show under it)
-view = "Dashboard"
-if USER in ADMINS:
-    view = st.sidebar.radio("View", ["Dashboard", "All favourites"], key="view")
+choice = st.sidebar.radio("Dashboard", list(DATASETS), key="dataset")
 st.sidebar.divider()
-if view == "All favourites":
-    all_favs_page()
-else:
-    choice = st.sidebar.radio("Dashboard", list(DATASETS), key="dataset")
-    st.sidebar.divider()
-    render(DATASETS[choice])
+render(DATASETS[choice])
