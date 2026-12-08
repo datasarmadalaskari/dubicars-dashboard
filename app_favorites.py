@@ -1,0 +1,961 @@
+import hmac
+import io
+import json
+import os
+import re
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+st.set_page_config(page_title="Car Market Dashboard", page_icon="🚗", layout="wide",
+                   initial_sidebar_state="expanded")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATASETS = {
+    "Chinese-spec cars (UAE)": dict(secret="drive_link", file="dubicars_chinese.xlsx",
+                                    kind="dubicars", currencies=["AED", "USD"],
+                                    title="🚗 Chinese-spec cars — UAE market"),
+    "Luxury cars (Canada & UAE)": dict(secret="drive_link_luxury", file="luxury_cars.xlsx",
+                                       kind="luxury", currencies=["USD", "CAD", "AED"],
+                                       title="Luxury cars — Canada & UAE"),
+}
+TOP_N = 10
+KM_CUT = 150                  # mileage filter on the Chinese-spec tab: under / over this
+PEG = 3.67                    # 1 USD = 3.67 AED (UAE fixed peg)
+UP, DOWN, FLAT = "#d1495b", "#2a9d8f", "#8d99ae"   # price up = red, down = green
+
+st.markdown("""<style>
+.block-container {padding-top: 3rem; padding-bottom: 1rem;}
+[data-baseweb="tab"] p {font-size: 1.05rem; font-weight: 600;}
+[data-testid="stMetricValue"] {font-size: 2rem;}
+</style>""", unsafe_allow_html=True)
+
+
+def secret(name):
+    try:
+        return st.secrets.get(name, "")
+    except Exception:
+        return ""
+
+
+# ------------------------------------------------------------------ password
+def password_ok():
+    pw = secret("password")
+    if not pw or st.session_state.get("auth"):
+        return True
+    with st.form("login"):
+        st.subheader("🔒 Car market dashboard")
+        typed = st.text_input("Password", type="password")
+        if st.form_submit_button("Open"):
+            if hmac.compare_digest(typed, pw):
+                st.session_state["auth"] = True
+                st.rerun()
+            st.error("Wrong password")
+    return False
+
+
+if not password_ok():
+    st.stop()
+
+
+# ------------------------------------------------------------------ exchange rate
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def live_rate(symbol):
+    """today's market rate: 1 USD = ? <symbol>  (None if the lookup fails)"""
+    import requests
+    for url, pick in [("https://open.er-api.com/v6/latest/USD",
+                       lambda j: (j["rates"][symbol], j.get("time_last_update_utc", "")[:16])),
+                      (f"https://api.frankfurter.dev/v1/latest?base=USD&symbols={symbol}",
+                       lambda j: (j["rates"][symbol], j.get("date", "")))]:
+        try:
+            r = requests.get(url, timeout=10)
+            r.raise_for_status()
+            rate, when = pick(r.json())
+            return float(rate), when, url.split("/")[2]
+        except Exception:
+            continue
+    return None
+
+
+# ------------------------------------------------------------------ data
+@st.cache_data(show_spinner="Getting the latest data...", ttl=900)
+def fetch_drive(link):
+    """download the Drive file (shared as 'Anyone with the link')"""
+    import requests
+    m = re.search(r"/d/([\w-]{20,})", link) or re.search(r"id=([\w-]{20,})", link)
+    fid = m.group(1) if m else link.strip()
+    s = requests.Session()
+    r = s.get("https://drive.google.com/uc", params={"export": "download", "id": fid},
+              timeout=120)
+    if r.content[:2] != b"PK":                         # Drive's "can't scan" page
+        tok = re.search(r'name="confirm" value="([^"]+)"', r.text)
+        uuid = re.search(r'name="uuid" value="([^"]+)"', r.text)
+        r = s.get("https://drive.usercontent.google.com/download",
+                  params={"id": fid, "export": "download", "confirm": tok.group(1) if tok else "t",
+                          **({"uuid": uuid.group(1)} if uuid else {})}, timeout=120)
+    if r.status_code != 200 or r.content[:2] != b"PK":
+        raise RuntimeError("Drive did not return the Excel file - is it shared as "
+                           "'Anyone with the link'?")
+    when = r.headers.get("Last-Modified") or r.headers.get("Date")
+    return r.content, when
+
+
+def read_sheet(xl, name, cols=None):
+    """read one sheet fast (calamine when installed), optionally only some columns"""
+    kw = {"usecols": (lambda c: c in cols)} if cols else {}
+    return pd.read_excel(xl, name, **kw)
+
+
+def open_book(src):
+    data = io.BytesIO(src) if isinstance(src, bytes) else src
+    try:
+        return pd.ExcelFile(data, engine="calamine")
+    except Exception:
+        if hasattr(data, "seek"):
+            data.seek(0)
+        return pd.ExcelFile(data)
+
+
+def _header_key(value):
+    """Normalize a spreadsheet header so naming variants can be recognized."""
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def _looks_like_clean_name_header(value):
+    key = _header_key(value)
+    has_clean_marker = any(tag in key for tag in (
+        "clean", "normalized", "standardized", "canonical", "final", "std"
+    ))
+    has_vehicle_name = any(name in key for name in ("make", "model"))
+    return has_clean_marker and has_vehicle_name
+
+
+def _find_clean_name_column(frame, field):
+    """Find a cleaned Make/Model column, allowing common header variants."""
+    aliases = {
+        "make": (
+            "makeclean", "cleanmake", "makecleaned", "cleanedmake",
+            "makenormalized", "normalizedmake", "makestandardized",
+            "standardizedmake", "makecanonical", "canonicalmake",
+            "makefinal", "finalmake", "makestd", "stdmake"
+        ),
+        "model": (
+            "modelclean", "cleanmodel", "modelcleaned", "cleanedmodel",
+            "modelnormalized", "normalizedmodel", "modelstandardized",
+            "standardizedmodel", "modelcanonical", "canonicalmodel",
+            "modelfinal", "finalmodel", "modelstd", "stdmodel"
+        ),
+    }
+    normalized = {_header_key(col): col for col in frame.columns}
+    for alias in aliases[field]:
+        if alias in normalized:
+            return normalized[alias]
+    for col in frame.columns:
+        key = _header_key(col)
+        if field in key and any(tag in key for tag in (
+            "clean", "normalized", "standardized", "canonical", "final", "std"
+        )):
+            return col
+    return None
+
+
+def _apply_clean_vehicle_names(frame):
+    """Use the workbook's cleaned Make/Model fields when present."""
+    for field in ("make", "model"):
+        raw = frame[field] if field in frame.columns else pd.Series("", index=frame.index)
+        raw = raw.fillna("").astype(str).str.strip()
+        clean_col = _find_clean_name_column(frame, field)
+        if clean_col:
+            clean_values = frame[clean_col]
+            # Avoid displaying numeric model names as e.g. 5.0.
+            def clean_value(value):
+                if pd.isna(value):
+                    return ""
+                if isinstance(value, (int, float)) and float(value).is_integer():
+                    return str(int(value))
+                return str(value).strip()
+            clean = clean_values.map(clean_value)
+            valid = ~clean.str.lower().isin(("", "nan", "none", "null"))
+            frame[f"{field}_raw"] = raw
+            frame[field] = clean.where(valid, raw)
+        else:
+            # This workbook currently has Clean_Model but no Clean_Make.
+            frame[field] = raw.str.title()
+
+    # DubiCars workbook uses the header "Trim" (capital T); the dashboard
+    # expects the normalized lowercase name "trim" for its table and details.
+    if "trim" not in frame.columns:
+        trim_col = next((c for c in frame.columns if _header_key(c) == "trim"), None)
+        if trim_col:
+            frame["trim"] = frame[trim_col]
+    return frame
+
+
+LUX_COLS = {"source", "listing_id", "url", "make", "model", "year", "seller_name", "country",
+            "price_usd", "price_aed", "price_cad", "status", "first_seen_at", "last_seen_at",
+            "removed_at", "description", "trim", "mileage_km", "image_1"}
+LUX_HIST_COLS = {"source", "listing_id", "car_listing_id", "price", "recorded_at", "currency"}
+
+
+def _num(s):
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _ratio(a, b):
+    ok = (a > 0) & (b > 0)
+    return float((a[ok] / b[ok]).median()) if ok.any() else None
+
+
+def read_dubicars(xl):
+    df = pd.read_excel(xl, "listings")
+    hist = pd.read_excel(xl, "price_history") if "price_history" in xl.sheet_names \
+        else pd.DataFrame(columns=["car_id", "checked_at", "price_aed"])
+    key = "listing_id" if "listing_id" in df.columns and "listing_id" in hist.columns else "car_id"
+    col = lambda c, d=None: df[c] if c in df.columns else pd.Series(d, index=df.index)
+    df["_key"] = df[key].astype(str)
+    aed, usd = _num(col("price_aed")), _num(col("price_usd"))
+    aed_rate = _ratio(aed, usd) or PEG
+    df["price"] = usd.where(usd > 0, aed / aed_rate)                     # base = USD
+    df["ad_status"] = col("ad_status", "").fillna("").astype(str).str.strip().replace("", "Active")
+    df["market"] = "UAE"
+    df["site"] = "DubiCars"
+    h = pd.DataFrame({"_key": hist[key].astype(str),
+                      "checked_at": pd.to_datetime(hist["checked_at"], errors="coerce"),
+                      "price": _num(hist["price_aed"]) / aed_rate})
+    return df, h, {"USD": 1.0, "AED": aed_rate}, "DubiCars"
+
+
+def read_luxury(xl):
+    # Read the standard dashboard fields plus any Make/Model clean columns found in the sheet.
+    listing_headers = pd.read_excel(xl, "listings", nrows=0).columns
+    clean_name_cols = {c for c in listing_headers if _looks_like_clean_name_header(c)}
+    df = read_sheet(xl, "listings", LUX_COLS | clean_name_cols)
+    hist = read_sheet(xl, "price_history", LUX_HIST_COLS)
+    df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
+    usd = _num(df["price_usd"])
+    rates = {"USD": 1.0, "AED": _ratio(_num(df["price_aed"]), usd) or PEG,
+             "CAD": _ratio(_num(df["price_cad"]), usd) or 1.39}
+    df["price"] = usd
+    df["ad_status"] = df["status"].fillna("Active").astype(str).str.strip()
+    df["market"] = df["country"].map({"CA": "Canada", "AE": "UAE"}).fillna(df["country"])
+    df["site"] = df["source"].map({"autotrader_ca": "Autotrader", "dubizzle_ae": "Dubizzle"})\
+        .fillna(df["source"])
+    cur = hist["currency"].fillna("USD").str.upper().map(rates).fillna(1.0)
+    # car_listing_id = the car's current ad, so a re-posted car keeps one price line
+    hid = hist["car_listing_id"] if "car_listing_id" in hist.columns else hist["listing_id"]
+    h = pd.DataFrame({"_key": hist["source"].astype(str) + "|" + hid.astype(str),
+                      "checked_at": pd.to_datetime(hist["recorded_at"], errors="coerce"),
+                      "price": _num(hist["price"]) / cur})
+    src = " + ".join(sorted({"autotrader_ca": "Autotrader.ca", "dubizzle_ae": "Dubizzle"}
+                            .get(x, x) for x in df["source"].dropna().unique()))
+    return df, h, rates, src
+
+
+CACHE_VERSION = 4      # use Clean_Model and normalize the Trim column
+
+
+@st.cache_data(show_spinner="Loading...")
+def load(src, stamp, kind, version=CACHE_VERSION):   # stamp in the key -> reloads when the file changes
+    xl = open_book(src)
+    df, hist, rates, source = (read_luxury if kind == "luxury" else read_dubicars)(xl)
+    col = lambda c, d=None: df[c] if c in df.columns else pd.Series(d, index=df.index)
+    for c in ["first_seen_at", "last_seen_at"]:
+        df[c] = pd.to_datetime(col(c), errors="coerce")
+    df["year"] = _num(col("year"))
+    df["seller_name"] = col("seller_name", "").fillna("").astype(str).str.strip()
+    df = _apply_clean_vehicle_names(df)
+    df["car"] = (df["make"] + " " + df["model"] + " "
+                 + df["year"].astype("Int64").astype(str)).str.replace(r"\s+", " ", regex=True).str.strip()
+    hist = hist.dropna(subset=["checked_at", "price"])
+    hist = hist[hist["price"] > 0]
+
+    # one price per ad per day, carried forward until the ad was last seen
+    # (price_history only keeps a row when the price moves)
+    h = hist.assign(day=hist["checked_at"].dt.normalize()).sort_values("checked_at")
+    h = h.groupby(["_key", "day"])["price"].last().reset_index()
+    # an ad that is now "price on request" stops at its last real price
+    idx = df.set_index("_key")
+    end = idx["last_seen_at"].dt.normalize().where(idx["price"].notna())
+    end = end[~end.index.duplicated()]
+    span = h.groupby("_key")["day"].agg(["min", "max"])
+    span["end"] = pd.concat([span["max"], end.reindex(span.index)], axis=1).max(axis=1)
+    n = ((span["end"] - span["min"]).dt.days + 1).clip(lower=1).astype(int)
+    grid = pd.DataFrame({"_key": span.index.repeat(n), "day": span["min"].repeat(n).values})
+    grid["day"] = grid["day"] + pd.to_timedelta(grid.groupby("_key").cumcount(), unit="D")
+    daily = grid.merge(h, how="left")
+    daily["price"] = daily.groupby("_key")["price"].ffill()
+    daily = daily.merge(df[["_key", "car", "make", "model", "seller_name"]], on="_key")
+    return df, daily, rates, source
+
+
+# ------------------------------------------------------------------ favourites (shared Google Sheet)
+FAV_USERS = [
+    "sarmad@sarmadalaskari.com",
+    "itsleito@gmail.com",
+    "ahmed@sarmadalaskari.com",
+    "data@sarmadalaskari.com",
+]
+FAV_SPREADSHEET_ID = "19NW_agVtp1hJnhXVbbM3TzKLoUPA1LkQ"
+FAV_WORKSHEET = "Favorites"
+FAV_HEADERS = ["user", "dataset", "listing_key", "car", "note", "added_at", "url"]
+
+
+def fav_worksheet():
+    """Connect to the shared Google Sheet using a Streamlit service account."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    info = dict(st.secrets["gcp_service_account"])
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    credentials = Credentials.from_service_account_info(info, scopes=scopes)
+    client = gspread.authorize(credentials)
+    spreadsheet = client.open_by_key(FAV_SPREADSHEET_ID)
+    try:
+        ws = spreadsheet.worksheet(FAV_WORKSHEET)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=FAV_WORKSHEET, rows=1000, cols=len(FAV_HEADERS))
+    if not ws.get_all_values():
+        ws.append_row(FAV_HEADERS)
+    return ws
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_favs(user, kind):
+    """Return the listing keys saved by this user in this dataset."""
+    ws = fav_worksheet()
+    rows = ws.get_all_records()
+    return {
+        str(row.get("listing_key", "")).strip()
+        for row in rows
+        if str(row.get("user", "")).strip().lower() == user.lower()
+        and str(row.get("dataset", "")).strip() == kind
+        and str(row.get("listing_key", "")).strip()
+    }
+
+
+def save_fav(user, kind, car, add=True):
+    """Add or remove one user's favourite from the shared Google Sheet."""
+    ws = fav_worksheet()
+    values = ws.get_all_values()
+    if not values:
+        ws.append_row(FAV_HEADERS)
+        values = [FAV_HEADERS]
+    headers = values[0]
+    col = {name: headers.index(name) for name in FAV_HEADERS if name in headers}
+    if len(col) != len(FAV_HEADERS):
+        raise RuntimeError("Favorites tab headers do not match the required columns.")
+
+    key = str(car.get("_key", ""))
+    matches = []
+    for row_number, row in enumerate(values[1:], start=2):
+        cell = lambda name: row[col[name]] if len(row) > col[name] else ""
+        if (cell("user").strip().lower() == user.lower()
+                and cell("dataset").strip() == kind
+                and cell("listing_key").strip() == key):
+            matches.append(row_number)
+
+    if add:
+        if not matches:
+            ws.append_row([
+                user, kind, key, str(car.get("car", "")),
+                str(car.get("note", "") or ""),
+                pd.Timestamp.now(tz="Asia/Amman").isoformat(),
+                str(car.get("url", "") or ""),
+            ], value_input_option="USER_ENTERED")
+    else:
+        for row_number in reversed(matches):
+            ws.delete_rows(row_number)
+
+    load_favs.clear()
+
+
+# ------------------------------------------------------------------ one tab per dataset
+def render(DS):
+    # ------------------------------------------------------------------ dataset
+    try:
+        link = secret(DS["secret"])
+        if link:
+            content, when = fetch_drive(link)
+            df, daily, RATES, SOURCE = load(content, len(content), DS["kind"])
+            updated = pd.to_datetime(when, errors="coerce", utc=True)
+        else:
+            path = next((p for p in [os.path.join(HERE, DS["file"]),
+                                     os.path.join(HERE, "output", DS["file"]),
+                                     os.path.join(HERE, "..", "output", DS["file"])]
+                         if os.path.exists(p)), None)
+            if not path:
+                st.error(f"No data for this dataset: add **{DS['secret']}** (the Drive link of "
+                         f"{DS['file']}) in the app Secrets.")
+                return
+            df, daily, RATES, SOURCE = load(path, os.path.getmtime(path), DS["kind"])
+            updated = pd.Timestamp(os.path.getmtime(path), unit="s", tz="UTC")
+    except Exception as e:
+        st.error(f"Couldn't load the data: {e}")
+        return
+    updated = updated.tz_convert("Asia/Amman") if pd.notna(updated) else None
+    if "site" not in df.columns:                 # data cached by an older version of the app
+        df = df.assign(site=df["source"].map({"autotrader_ca": "Autotrader",
+                                              "dubizzle_ae": "Dubizzle"}).fillna(df["source"])
+                       if "source" in df.columns else "DubiCars")
+    last_scrape = df["last_seen_at"].max()
+
+    # ------------------------------------------------------------------ header
+    st.title(DS["title"])
+    st.caption(f"{SOURCE} · last scrape {last_scrape:%d %b %Y, %H:%M} · data since "
+               f"{df['first_seen_at'].min():%d %b %Y}"
+               + (f" · file from {updated:%d %b %H:%M}" if updated is not None else ""))
+
+    # ------------------------------------------------------------------ filters (side panel)
+    sb = st.sidebar
+    K = DS["kind"]
+    sb.markdown("### Filters")
+    df["model_t"] = df["model"].fillna("").astype(str).str.strip()
+    markets = sorted(m for m in df["market"].dropna().unique() if m)
+    sites = sorted(x for x in df["site"].dropna().unique() if x)
+    statuses = sorted(df["ad_status"].dropna().unique(),
+                      key=lambda x: (x != "Active", x != "Removed", x))
+    filter_keys = [f"{K}_{n}" for n in ("site", "market", "make", "model", "year", "status", "km", "noprice", "changed")]
+    if sb.button("✕ Clear filters", key=f"{K}_clear", width="stretch"):
+        for fk in filter_keys:
+            st.session_state.pop(fk, None)
+        st.rerun()
+
+    # status: starts on Active only (the cars for sale now)
+    pick_status = sb.multiselect("Status", statuses,
+                                 default=["Active"] if "Active" in statuses else None,
+                                 key=f"{K}_status", placeholder="All statuses",
+                                 help="Starts on Active = cars for sale now. Add Removed to see "
+                                      "sold / taken-down ads too, or clear it for all.")
+    # NEW: hide ads with no price ("price on request")
+    hide_no_price = sb.checkbox("Hide cars without a price", key=f"{K}_noprice",
+                                help="Leaves out ads that show 'price on request'.")
+    only_changed = sb.checkbox("Only cars whose price changed", key=f"{K}_changed",
+                               help="Shows only ads whose price moved (up or down) since the first scrape.")
+    pick_site = sb.multiselect("Site", sites, key=f"{K}_site", placeholder="All sites",
+                               help="Autotrader = Canada (autotrader.ca), Dubizzle = UAE") \
+        if len(sites) > 1 else []
+    pick_market = sb.multiselect("Market", markets, key=f"{K}_market", placeholder="All markets") \
+        if len(markets) > 1 and len(sites) < 2 else []
+    # Make -> Model: both filters use the cleaned vehicle names when available.
+    sub = df[df["site"].isin(pick_site)] if pick_site else df
+    sub = sub[sub["market"].isin(pick_market)] if pick_market else sub
+    makes = sorted(m for m in sub["make"].dropna().unique() if str(m).strip())
+    pick = sb.multiselect("Make", makes, key=f"{K}_make", placeholder="All makes",
+                          help="Uses the cleaned Make name from the listings file when available.")
+    if pick:
+        sub = sub[sub["make"].isin(pick)]
+    models = sorted(m for m in sub["model_t"].dropna().unique() if str(m).strip())
+    pick_model = sb.multiselect("Model", models, key=f"{K}_model", placeholder="All models",
+                                help="Models are narrowed to the selected Make above.")
+    if pick_model:
+        sub = sub[sub["model_t"].isin(pick_model)]
+    years = sorted(int(y) for y in sub["year"].dropna().unique())
+    pick_year = sb.multiselect("Year", years, key=f"{K}_year", placeholder="All years")
+    # mileage: All / under 150 km / 150 km+  (Chinese-spec only)
+    km_opts = ["All", f"Under {KM_CUT} km", f"{KM_CUT} km+"]
+    pick_km = "All"
+    if K == "dubicars" and "mileage_km" in df.columns:
+        pick_km = sb.radio("Mileage", km_opts, key=f"{K}_km",
+                           help=f"Under {KM_CUT} km = new or almost new cars. "
+                                "Ads that show no km appear only under All.")
+
+    sb.divider()
+    CUR = sb.radio("Currency", DS["currencies"], horizontal=True, key=f"{K}_cur")
+    if sb.button("↻ Refresh data", help="Read the latest file from Google Drive now",
+                 key=f"{K}_refresh", width="stretch"):
+        st.cache_data.clear()
+        st.rerun()
+
+    # ------------------------------------------------------------------ favourites (sidebar)
+    fav_user = st.session_state["fav_user"]
+    fav_error = None
+    try:
+        favs = load_favs(fav_user, K)
+    except Exception as e:
+        # Keep the market dashboard usable even when the optional Favorites
+        # connection has not been configured yet.
+        favs = set()
+        fav_error = str(e)
+    fav_df = df[df["_key"].isin(favs)]
+    fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
+                         + " · " + fav_df["ad_status"]))
+    sb.divider()
+    sb.markdown(f"### ⭐ Favourites for {fav_user} ({len(fav_df)})")
+    if fav_error:
+        sb.warning("Favorites are temporarily unavailable. The car dashboard is still working. Add the gcp_service_account details in Streamlit Secrets to enable saving and loading favorites.")
+    if fav_label:
+        remove_key = sb.selectbox(
+            "Choose a favourite to remove",
+            options=[""] + list(fav_label),
+            format_func=lambda key: "Select a car..." if not key else fav_label[key],
+            key=f"{K}_{fav_user}_remove_fav",
+        )
+        if remove_key and sb.button("Remove selected favourite", key=f"{K}_{fav_user}_remove_btn"):
+            try:
+                car_row = df[df["_key"] == remove_key].iloc[0]
+                save_fav(fav_user, K, car_row, add=False)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Couldn't remove favourite: {e}")
+    else:
+        sb.caption("No favourites saved for this user in this dataset yet.")
+
+    # prices are stored in USD -> show in the chosen currency
+    FX = RATES.get(CUR, 1.0)
+    df = df.assign(price=df["price"] * FX)
+    daily = daily.assign(price=daily["price"] * FX)
+    # each ad's first vs last price over its whole history (before any filter)
+    span_px = daily.dropna(subset=["price"]).sort_values("day").groupby("_key")["price"].agg(["first", "last"])
+    diff_px = span_px["last"] - span_px["first"]
+    changed_keys = set(diff_px[diff_px.abs() > 0.5].index)
+    flag_map = pd.Series("", index=diff_px.index)
+    flag_map[diff_px < -0.5] = "⬇️ cheaper"
+    flag_map[diff_px > 0.5] = "⬆️ pricier"
+    df["price_flag"] = df["_key"].map(flag_map).fillna("")
+    if pick_site:
+        df = df[df["site"].isin(pick_site)]
+    if pick_market:
+        df = df[df["market"].isin(pick_market)]
+    if pick:
+        df = df[df["make"].isin(pick)]
+    if pick_model:
+        df = df[df["model_t"].isin(pick_model)]
+    if pick_year:
+        df = df[df["year"].isin(pick_year)]
+    if pick_km != "All":
+        km = _num(df["mileage_km"])
+        df = df[(km < KM_CUT) if pick_km == km_opts[1] else (km >= KM_CUT)]
+    if pick_status:
+        df = df[df["ad_status"].isin(pick_status)]
+    # NEW: drop ads without a real price (blank, NaN or 0)
+    if hide_no_price:
+        df = df[df["price"].notna() & (df["price"] > 0)]
+    if only_changed:
+        df = df[df["_key"].isin(changed_keys)]
+    daily = daily[daily["_key"].isin(df["_key"])]
+    if df.empty:
+        st.warning("No cars match these filters.")
+        return
+
+    live = df                        # the cars in the chosen status(es) - Active by default
+    status_txt = ("for sale now" if pick_status == ["Active"]
+                  else "· " + " + ".join(pick_status) if pick_status else "· all statuses")
+    grain = "M"                      # monthly view
+    grain_txt = "month" if grain == "M" else "week"
+    daily["period"] = daily["day"].dt.to_period(grain).dt.start_time
+
+    # per ad: price in each period = its last price in that period
+    per = daily.sort_values("day").groupby(["_key", "period"]).last().reset_index()
+    periods = sorted(per["period"].unique())
+    cur_p = periods[-1] if periods else None
+    prev_p = periods[-2] if len(periods) > 1 else None
+
+
+    def compare(by):
+        """median price per group this period vs last period, only ads online in BOTH."""
+        if prev_p is None:
+            return pd.DataFrame()
+        two = per[per["period"].isin([prev_p, cur_p])]
+        both = two.groupby("_key")["period"].nunique()
+        two = two[two["_key"].isin(both[both == 2].index)]
+        t = two.pivot_table(index=by, columns="period", values="price", aggfunc="median")
+        t.columns = ["before", "now"]
+        t["change_pct"] = (t["now"] / t["before"] - 1) * 100
+        return t.reset_index()
+
+
+    ads_cmp = compare("_key")
+    cut = int((ads_cmp["change_pct"] < -0.5).sum()) if len(ads_cmp) else 0
+    rise = int((ads_cmp["change_pct"] > 0.5).sum()) if len(ads_cmp) else 0
+    # typos like 1 -> 166,000 would wreck an average, so each ad's change is capped at ±50%
+    avg_chg = ads_cmp["change_pct"].clip(-50, 50).mean() if len(ads_cmp) else None
+
+    # ------------------------------------------------------------------ KPIs
+    def money(v):
+        if pd.isna(v):
+            return "—"
+        return f"{v / 1e6:,.2f}M {CUR}" if v >= 1e6 else f"{v / 1e3:,.1f}K {CUR}"
+
+
+    k = st.columns(5)
+    k[0].metric(f"Cars {status_txt}", f"{len(live):,}")
+    med = live["price"].median()
+    k[1].metric("Median price", money(med),
+                help="The middle price: half the cars cost less, half cost more.")
+    if avg_chg is None:
+        k[2].metric(f"Prices vs last {grain_txt}", "—")
+    else:
+        word = "Up" if avg_chg > 0.05 else "Down" if avg_chg < -0.05 else "Flat"
+        k[2].metric(f"Prices vs last {grain_txt}", word, f"{avg_chg:+.1f}%",
+                    delta_color="inverse" if word != "Flat" else "off")
+    k[3].metric("Cars that got cheaper", f"{cut:,}", f"{rise:,} got more expensive",
+                delta_color="off")
+
+    # ads online per week, by make, make + model, or individual car
+    wk_by = st.radio(
+        "Show weekly ads by",
+        ["Make", "Make + Model", "Car"],
+        horizontal=True,
+        key=f"{K}_wk_by"
+    )
+    wdf = daily.assign(week=daily["day"].dt.to_period("W").dt.start_time)
+
+    # Keep Make and Model as separate columns so identical model names
+    # from different manufacturers are never combined.
+    group_cols = {
+        "Make": ["make"],
+        "Make + Model": ["make", "model"],
+        "Car": ["car"]
+    }[wk_by]
+
+    pv = wdf.groupby(group_cols + ["week"])["_key"].nunique().unstack("week", fill_value=0)
+    if len(pv.columns):
+        pv = pv.sort_values(pv.columns[-1], ascending=False)
+        weeks = list(pv.columns)
+        pv.columns = [f"{c:%d %b}" for c in weeks]
+        if len(weeks) >= 2:
+            pv["change"] = pv.iloc[:, -1] - pv.iloc[:, -2]
+        pv = pv.reset_index()
+        st.subheader(f"📅 Ads online per week — {wk_by}")
+        st.dataframe(
+            pv,
+            hide_index=True,
+            width="stretch",
+            height=420,
+            column_config={
+                "make": "Make",
+                "model": "Model",
+                "car": "Car",
+                "change": st.column_config.NumberColumn(
+                    "Change (last vs previous week)", format="%+d"
+                )
+            }
+        )
+        st.caption("The latest week is up to today, so its count can still change.")
+
+    rate_cur = CUR if CUR != "USD" else next(c for c in DS["currencies"] if c != "USD")
+    file_rate = RATES.get(rate_cur, 1.0)
+    lr = live_rate(rate_cur)
+    pegged = rate_cur == "AED"
+    if lr:
+        rate, when, src = lr
+        diff = (file_rate / rate - 1) * 100
+        k[4].metric("1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}", f"today {rate:.4f} ({diff:+.2f}%)",
+                    delta_color="off",
+                    help=f"Rate used in our data: {file_rate:.4f} {rate_cur}"
+                         + (" (UAE fixed peg - the AED is pegged to the USD, so the difference is ~0)."
+                            if pegged else " (the scraper's rate at the time it saved the prices).")
+                         + f" Market rate today from {src} ({when}).")
+    else:
+        k[4].metric("1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}",
+                    "UAE fixed peg" if pegged else "rate used in our data", delta_color="off",
+                    help="Today's market rate couldn't be loaded right now.")
+
+    # ------------------------------------------------------------------ description search
+    q = st.text_input("🔎 Search in the ad descriptions",
+                      placeholder="e.g. warranty, full option, accident free, sunroof ...",
+                      key=f"{DS['kind']}_search",
+                      help='Finds cars whose description has ALL the words you type (any order, '
+                           'not case-sensitive). Put words in "quotes" for an exact phrase, e.g. '
+                           '"5 years". The filters above narrow it further.')
+    if q.strip():
+        desc = df["description"].fillna("").astype(str) if "description" in df.columns \
+            else pd.Series("", index=df.index)
+        if not desc.str.strip().any():
+            st.info("This file has no ad descriptions yet - they come with the next daily scrape.")
+        else:
+            # words in any order; "quoted words" = that exact phrase
+            words = [(a or b).lower() for a, b in re.findall(r'"([^"]+)"|(\S+)', q.strip())]
+            words = [w for w in words if w]
+            low = desc.str.lower()
+            hit = pd.Series(True, index=df.index)
+            for w in words:
+                hit &= low.str.contains(w, regex=False)
+            res = df[hit].copy()
+
+            def snippet(text):
+                t = str(text)
+                i = t.lower().find(max(words, key=len))
+                a, b = max(0, i - 90), min(len(t), i + 160)
+                return ("…" if a else "") + t[a:b].replace("\n", " ") + ("…" if b < len(t) else "")
+            res["found"] = desc[hit].map(snippet)
+            res = res.sort_values(["ad_status", "last_seen_at"], ascending=[True, False])
+            n_live = int((res["ad_status"] == "Active").sum())
+            st.caption(f"**{len(res):,}** car(s) mention “{q.strip()}” · {n_live:,} still for sale")
+            cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "seller_name", "price", "mileage_km",
+                                "ad_status", "found", "url"] if c in res.columns
+                    and not (c == "site" and len(sites) < 2)]
+            st.dataframe(res[cols].head(500), hide_index=True, width="stretch", height=380,
+                         column_config={
+                             "image_1": st.column_config.ImageColumn("Photo", width="small"),
+                             "site": "Site",
+                             "car": "Car", "trim": "Trim", "seller_name": "Dealer",
+                             "price": st.column_config.NumberColumn(f"Price ({CUR})", format="%d"),
+                             "mileage_km": st.column_config.NumberColumn("km", format="%d"),
+                             "ad_status": "Status",
+                             "found": st.column_config.TextColumn("Description", width="large"),
+                             "url": st.column_config.LinkColumn("Ad", display_text="open")})
+            if len(res) > 500:
+                st.caption("Showing the first 500 - add more words or filters to narrow it.")
+
+    st.divider()
+
+    # ------------------------------------------------------------------ price over time
+    top_cars = live["car"].value_counts().head(TOP_N).index.tolist()
+    c1, c2 = st.columns([3, 2], gap="large")
+    with c1:
+        st.subheader(f"Price per {grain_txt} — most listed cars")
+        chosen = st.multiselect("Cars", sorted(df["car"].unique()), default=top_cars[:5],
+                                key=f"{DS['kind']}_cars_{'|'.join(pick + pick_model + [str(y) for y in pick_year] + pick_market + pick_site + [pick_km] + pick_status)}",
+                                label_visibility="collapsed")
+        line = per[per["car"].isin(chosen)].groupby(["period", "car"])["price"]\
+            .median().reset_index()
+        if line.empty:
+            st.info("Pick a car above.")
+        else:
+            fig = px.line(line, x="period", y="price", color="car", markers=True)
+            fig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0), legend_title=None,
+                              legend=dict(orientation="h", y=-0.15), hovermode="x unified")
+            fig.update_xaxes(title=None, tickformat="%d %b" if grain == "W" else "%b %Y",
+                             dtick=None if grain == "W" else "M1")
+            fig.update_yaxes(title=CUR, tickformat=",.0f")
+            st.plotly_chart(fig, width="stretch")
+        st.caption(f"Each point = the car's median price that month in {CUR} (each ad's last "
+                   "price in the month). The current month is month-to-date.")
+
+    with c2:
+        st.subheader(f"Top {TOP_N} cars: median price before vs now ({CUR})")
+        t = compare("car")
+        t = t[t["car"].isin(top_cars)] if len(t) else t
+        if t.empty:
+            st.info(f"Needs 2 {grain_txt}s of data.")
+        else:
+            t["ads"] = t["car"].map(live["car"].value_counts())
+            t = t.sort_values("ads", ascending=False)
+            t[" "] = t["change_pct"].map(lambda x: "⬆️" if x > 0.5 else "⬇️" if x < -0.5 else "➖")
+            bl = f"{prev_p:%b}" if grain == "M" else f"wk {prev_p:%d %b}"
+            nl = f"{cur_p:%b}" if grain == "M" else f"wk {cur_p:%d %b}"
+            st.dataframe(t[["car", "ads", "before", "now", "change_pct", " "]],
+                         hide_index=True, width="stretch", height=420,
+                         column_config={
+                             "car": "Car", "ads": "Ads",
+                             "before": st.column_config.NumberColumn(bl, format="%d"),
+                             "now": st.column_config.NumberColumn(nl, format="%d"),
+                             "change_pct": st.column_config.NumberColumn("Change", format="%+.1f%%")})
+
+    st.divider()
+
+    # ------------------------------------------------------------------ most listed
+    c3, c4 = st.columns(2, gap="large")
+    with c3:
+        st.subheader("Most listed cars")
+        m = live["car"].value_counts().head(TOP_N).rename_axis("car").reset_index(name="ads")
+        fig = px.bar(m, x="ads", y="car", orientation="h", text="ads")
+        fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0))
+        fig.update_yaxes(categoryorder="total ascending", title=None)
+        fig.update_xaxes(title=None, showticklabels=False)
+        st.plotly_chart(fig, width="stretch")
+    with c4:
+        st.subheader("Top dealers")
+        d = live[live["seller_name"] != ""]["seller_name"].value_counts().head(TOP_N)\
+            .rename_axis("dealer").reset_index(name="ads")
+        fig = px.bar(d, x="ads", y="dealer", orientation="h", text="ads",
+                     color_discrete_sequence=["#5b6c8f"])
+        fig.update_layout(height=380, margin=dict(l=0, r=0, t=10, b=0))
+        fig.update_yaxes(categoryorder="total ascending", title=None)
+        fig.update_xaxes(title=None, showticklabels=False)
+        st.plotly_chart(fig, width="stretch")
+
+    # ------------------------------------------------------------------ car list + details
+    st.divider()
+    st.subheader("🚘 Cars — click a row to see its details")
+    cars = df.sort_values(["last_seen_at", "first_seen_at"], ascending=False).copy()
+    if "days_online" not in cars.columns:
+        cars["days_online"] = (cars["last_seen_at"] - cars["first_seen_at"]).dt.days
+    MAX_ROWS = 3000
+    list_cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "mileage_km", "price", "seller_name",
+                             "city", "market", "ad_status", "price_flag", "first_seen_at", "days_online", "url"]
+                 if c in cars.columns and not (c in ("market", "site") and len(sites) < 2)]
+    table_cfg = {
+        "image_1": st.column_config.ImageColumn("Photo", width="small"),
+        "make": "Make", "model": "Model",
+        "year": st.column_config.NumberColumn("Year", format="%d"),
+        "trim": "Trim", "seller_name": "Dealer", "city": "City",
+        "market": "Market", "ad_status": "Status", "site": "Site",
+        "price_flag": "Price change",
+        "mileage_km": st.column_config.NumberColumn("km", format="%d"),
+        "price": st.column_config.NumberColumn(f"Price ({CUR})", format="%d"),
+        "first_seen_at": st.column_config.DateColumn("First seen", format="DD MMM YYYY"),
+        "days_online": st.column_config.NumberColumn("Days online"),
+        "url": st.column_config.LinkColumn("Ad", display_text="open")}
+    shown = cars.head(MAX_ROWS).reset_index(drop=True)
+    try:
+        ev = st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
+                          column_config=table_cfg, on_select="rerun",
+                          selection_mode="single-row", key=f"{DS['kind']}_cars_table")
+        sel = ev.selection.rows if ev is not None else []
+    except TypeError:                                   # older Streamlit: no row clicks
+        st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
+                     column_config=table_cfg)
+        sel = []
+    st.caption(f"{len(cars):,} car(s) with the filters above"
+               + (f" - showing the latest {MAX_ROWS:,}" if len(cars) > MAX_ROWS else "")
+               + ". Click the box at the start of a row to open the car.")
+
+    if sel:
+        car = shown.iloc[sel[0]]
+        with st.container(border=True):
+            imgs = [car.get(c) for c in ("image_1", "image_2", "image_3")]
+            imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
+            t1, t2 = st.columns([1.2, 2], gap="large")
+            with t1:
+                if imgs:
+                    st.image(imgs[0], width="stretch")
+                    if len(imgs) > 1:
+                        for col, u in zip(st.columns(len(imgs) - 1), imgs[1:]):
+                            col.image(u, width="stretch")
+                else:
+                    st.info("No photo for this ad.")
+                if isinstance(car.get("url"), str):
+                    st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
+            with t2:
+                is_fav = car["_key"] in favs
+                if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
+                             key=f"{K}_{fav_user}_togfav"):
+                    try:
+                        save_fav(fav_user, K, car, add=not is_fav)
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Couldn't update favourite: {e}")
+                st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
+                                                    and car['trim'] else ""))
+                p = car.get("price")
+                st.markdown(f"**{money(p) if pd.notna(p) else 'Price on request'}** · "
+                            f"{car.get('ad_status', '')}")
+                facts = [("Make", "make"), ("Model", "model"), ("Year", "year"),
+                         ("Condition", "condition"), ("km", "mileage_km"),
+                         ("Specs", "regional_specs"), ("Body", "body_type"), ("Fuel", "fuel_type"),
+                         ("Gearbox", "transmission"), ("Drive", "drivetrain"),
+                         ("Engine", "engine_band"), ("Cylinders", "cylinders"),
+                         ("Horsepower", "horsepower"), ("Doors", "doors"), ("Seats", "seats"),
+                         ("Colour", "exterior_colour"), ("Interior", "interior_colour"),
+                         ("Dealer", "seller_name"), ("Seller type", "seller_type"),
+                         ("City", "city"), ("Site", "site"), ("Market", "market"),
+                         ("First seen", "first_seen_at"), ("Last seen", "last_seen_at"),
+                         ("Days online", "days_online"), ("Removed on", "removed_at"),
+                         ("Price changes", "price_change_count"), ("Note", "note")]
+                def fmt(v):
+                    if isinstance(v, pd.Timestamp):
+                        return f"{v:%d %b %Y}"
+                    if isinstance(v, float) and v.is_integer():
+                        return f"{int(v):,}"
+                    return str(v)
+                rows = [(lab, str(int(car[c])) if c == "year" else fmt(car[c])) for lab, c in facts
+                        if c in car.index and pd.notna(car[c]) and str(car[c]).strip() not in ("", "nan")]
+                half = (len(rows) + 1) // 2
+                for col, part in zip(st.columns(2), (rows[:half], rows[half:])):
+                    col.markdown("\n".join(f"- **{a}:** {b}" for a, b in part))
+            hp = daily[daily["_key"] == car["_key"]].dropna(subset=["price"])
+            if hp["price"].nunique() > 1:
+                fig = px.line(hp, x="day", y="price", markers=False)
+                fig.update_layout(height=220, margin=dict(l=0, r=0, t=30, b=0),
+                                  title=f"Price history ({CUR})")
+                fig.update_xaxes(title=None)
+                fig.update_yaxes(title=None, tickformat=",.0f")
+                st.plotly_chart(fig, width="stretch")
+            elif len(hp):
+                st.caption(f"Price has not changed since {hp['day'].min():%d %b %Y}.")
+            desc = car.get("description")
+            if isinstance(desc, str) and desc.strip():
+                with st.expander("Description", expanded=True):
+                    st.write(desc)
+            else:
+                st.caption("No description for this ad yet.")
+
+    # ------------------------------------------------------------------ price changes per ad
+    def last_changes(daily, df):
+        """per ad: its last price change - old price, since when, changed on, days at each price"""
+        d = daily.dropna(subset=["price"]).sort_values(["_key", "day"])[["_key", "day", "price"]]
+        if d.empty:
+            return pd.DataFrame()
+        prev = d.groupby("_key")["price"].shift()
+        d["new_run"] = prev.isna() | ((d["price"] - prev).abs() > 0.5)
+        d["run"] = d.groupby("_key")["new_run"].cumsum()
+        runs = d.groupby(["_key", "run"]).agg(price=("price", "first"),
+                                              start=("day", "min"), end=("day", "max")).reset_index()
+        n = runs.groupby("_key")["run"].transform("max")
+        runs = runs[n >= 2]
+        if runs.empty:
+            return pd.DataFrame()
+        last = runs.groupby("_key").tail(2)
+        old = last.groupby("_key").head(1).set_index("_key")
+        new = last.groupby("_key").tail(1).set_index("_key")
+        first_seen = df.set_index("_key")["first_seen_at"].dt.normalize()
+        out = pd.DataFrame({
+            "old_price": old["price"],
+            "since": pd.concat([old["start"], first_seen.reindex(old.index)], axis=1).min(axis=1)
+                     .where(old["run"] == 1, old["start"]),
+            "changed_on": new["start"],
+            "new_price": new["price"],
+            "last_seen": new["end"],
+            "changes": runs.groupby("_key")["run"].max() - 1,
+        })
+        out["days_at_old_price"] = (out["changed_on"] - out["since"]).dt.days
+        out["days_at_new_price"] = (out["last_seen"] - out["changed_on"]).dt.days
+        out["change_pct"] = (out["new_price"] / out["old_price"] - 1) * 100
+        return out.reset_index()
+
+
+    with st.expander("Price changes per ad: old price, since when, when it changed", expanded=False):
+        lc = last_changes(daily, df)
+        if lc.empty:
+            st.info("No ad has changed its price yet.")
+        else:
+            cols = ["_key", "car", "site", "seller_name"] + (["url"] if "url" in df.columns else [])
+            lc = lc.merge(df[cols], on="_key")
+            o1, o2 = st.columns([2, 1])
+            order = o1.radio("Sort by", ["Most recent change", "Biggest change %", "Longest at old price"],
+                             key=f"{DS['kind']}_sort",
+                             horizontal=True)
+            direction = o2.radio("Show", ["All", "⬇️ cheaper", "⬆️ pricier"], horizontal=True,
+                                 key=f"{DS['kind']}_show")
+            if direction == "⬇️ cheaper":
+                lc = lc[lc["change_pct"] < 0]
+            elif direction == "⬆️ pricier":
+                lc = lc[lc["change_pct"] > 0]
+            if order == "Most recent change":
+                lc = lc.sort_values("changed_on", ascending=False)
+            elif order == "Biggest change %":
+                lc = lc.reindex(lc["change_pct"].abs().sort_values(ascending=False).index)
+            else:
+                lc = lc.sort_values("days_at_old_price", ascending=False)
+            show = ["car"] + (["site"] if len(sites) > 1 else []) + ["seller_name", "old_price", "since", "changed_on", "days_at_old_price",
+                    "new_price", "days_at_new_price", "change_pct", "changes"] + \
+                   (["url"] if "url" in lc.columns else [])
+            st.caption(f"{len(lc):,} ads changed price. Dates are scrape dates: 'changed on' is the first "
+                       "scrape that saw the new price. Days at new price = until the ad was last seen.")
+            st.dataframe(lc[show], hide_index=True, width="stretch", height=420,
+                         column_config={
+                             "car": "Car", "site": "Site", "seller_name": "Dealer",
+                             "old_price": st.column_config.NumberColumn(f"Old price ({CUR})", format="%d"),
+                             "since": st.column_config.DateColumn("Since", format="DD MMM YYYY"),
+                             "changed_on": st.column_config.DateColumn("Changed on", format="DD MMM YYYY"),
+                             "days_at_old_price": st.column_config.NumberColumn("Days at old price"),
+                             "new_price": st.column_config.NumberColumn(f"New price ({CUR})", format="%d"),
+                             "days_at_new_price": st.column_config.NumberColumn("Days at new price"),
+                             "change_pct": st.column_config.NumberColumn("Change", format="%+.1f%%"),
+                             "changes": st.column_config.NumberColumn("Changes", help="How many times this ad changed price"),
+                             "url": st.column_config.LinkColumn("Ad", display_text="open")})
+
+
+# which dataset: picked at the top of the side panel (its filters show under it)
+choice = st.sidebar.radio("Dashboard", list(DATASETS), key="dataset")
+st.sidebar.divider()
+st.sidebar.markdown("### 👤 Favourite user")
+st.sidebar.selectbox("Choose your email", FAV_USERS, key="fav_user")
+st.sidebar.divider()
+render(DATASETS[choice])
