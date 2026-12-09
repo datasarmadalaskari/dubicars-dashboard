@@ -3,6 +3,9 @@ import io
 import json
 import os
 import re
+import smtplib
+import ssl
+from email.message import EmailMessage
 
 import pandas as pd
 import plotly.express as px
@@ -39,6 +42,37 @@ def secret(name):
         return ""
 
 
+def send_favorite_email(recipient, car, currency):
+    """Send a confirmation when a user adds a car to Favorites."""
+    cfg = st.secrets["email"]
+    sender = str(cfg["sender"]).strip()
+    app_password = str(cfg["app_password"]).replace(" ", "").strip()
+    if not sender or not app_password:
+        raise RuntimeError("Email sender or Gmail App Password is missing from Streamlit Secrets.")
+
+    price = car.get("price")
+    price_text = f"{price:,.0f} {currency}" if pd.notna(price) and float(price) > 0 else "Price on request"
+    car_name = str(car.get("car", "Saved car"))
+    url = str(car.get("url", "") or "")
+    status = str(car.get("ad_status", "") or "Unknown")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Added to your car favorites: {car_name}"
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg.set_content(
+        f"Hi,\n\nYou successfully added this car to your Favorites.\n\n"
+        f"Car: {car_name}\nPrice: {price_text}\nAd status: {status}\n"
+        + (f"Ad link: {url}\n" if url else "")
+        + "\nYou will receive updates when this favorite's price or ad status changes.\n"
+    )
+
+    context = ssl.create_default_context()
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=context, timeout=20) as smtp:
+        smtp.login(sender, app_password)
+        smtp.send_message(msg)
+
+
 # ------------------------------------------------------------------ password
 def password_ok():
     pw = secret("password")
@@ -57,6 +91,9 @@ def password_ok():
 
 if not password_ok():
     st.stop()
+
+if st.session_state.get("fav_email_notice"):
+    st.info(st.session_state.pop("fav_email_notice"))
 
 
 # ------------------------------------------------------------------ exchange rate
@@ -824,6 +861,16 @@ def render(DS):
                              key=f"{K}_{fav_user}_togfav"):
                     try:
                         save_fav(fav_user, K, car, add=not is_fav)
+                        if not is_fav:
+                            try:
+                                send_favorite_email(fav_user, car, CUR)
+                                st.session_state["fav_email_notice"] = f"Confirmation email sent to {fav_user}."
+                            except Exception as email_error:
+                                st.session_state["fav_email_notice"] = (
+                                    f"Car saved, but the confirmation email could not be sent: {email_error}"
+                                )
+                        else:
+                            st.session_state["fav_email_notice"] = "Car removed from Favorites."
                         st.rerun()
                     except Exception as e:
                         st.error(f"Couldn't update favourite ({type(e).__name__}): {e!r}")
