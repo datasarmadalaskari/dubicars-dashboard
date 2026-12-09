@@ -296,7 +296,7 @@ FAV_USERS = [
     "ahmed@sarmadalaskari.com",
     "data@sarmadalaskari.com",
 ]
-FAV_SPREADSHEET_ID = "19NW_agVtp1hJnhXVbbM3TzKLoUPA1LkQ"
+FAV_SPREADSHEET_ID = "18eZecUvA3VdPOESzRlVCQ0Rh7msp4mbrA4zUXQzgtC8"
 FAV_WORKSHEET = "Favorites"
 FAV_HEADERS = ["user", "dataset", "listing_key", "car", "note", "added_at", "url"]
 
@@ -472,17 +472,21 @@ def render(DS):
 
     # ------------------------------------------------------------------ favourites (sidebar)
     fav_user = st.session_state["fav_user"]
+    fav_error = None
     try:
         favs = load_favs(fav_user, K)
     except Exception as e:
-        st.error(f"Couldn't connect to the Favorites Google Sheet: {e}")
-        st.info("Check the Google Sheets service-account setup in Streamlit Secrets and share the sheet with the service-account email.")
-        return
+        # Keep the market dashboard usable even when the optional Favorites
+        # connection has not been configured yet.
+        favs = set()
+        fav_error = str(e)
     fav_df = df[df["_key"].isin(favs)]
     fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
                          + " · " + fav_df["ad_status"]))
     sb.divider()
     sb.markdown(f"### ⭐ Favourites for {fav_user} ({len(fav_df)})")
+    if fav_error:
+        sb.warning("Favorites are temporarily unavailable. The car dashboard is still working. Add the gcp_service_account details in Streamlit Secrets to enable saving and loading favorites.")
     if fav_label:
         remove_key = sb.selectbox(
             "Choose a favourite to remove",
@@ -826,7 +830,8 @@ def render(DS):
                         save_fav(fav_user, K, car, add=not is_fav)
                         st.rerun()
                     except Exception as e:
-                        st.error(f"Couldn't update favourite: {e}")
+                        st.error(f"Couldn't update favourite ({type(e).__name__}): {e!r}")
+                        st.exception(e)
                 st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
                                                     and car['trim'] else ""))
                 p = car.get("price")
