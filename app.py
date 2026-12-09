@@ -480,29 +480,45 @@ def render(DS):
         # connection has not been configured yet.
         favs = set()
         fav_error = str(e)
-    fav_df = df[df["_key"].isin(favs)]
-    fav_label = dict(zip(fav_df["_key"], fav_df["car"] + " · " + fav_df["seller_name"]
-                         + " · " + fav_df["ad_status"]))
+    fav_df = df[df["_key"].isin(favs)].copy()
     sb.divider()
     sb.markdown(f"### ⭐ Favourites for {fav_user} ({len(fav_df)})")
     if fav_error:
-        sb.warning("Favorites are temporarily unavailable. The car dashboard is still working. Add the gcp_service_account details in Streamlit Secrets to enable saving and loading favorites.")
-    if fav_label:
-        remove_key = sb.selectbox(
-            "Choose a favourite to remove",
-            options=[""] + list(fav_label),
-            format_func=lambda key: "Select a car..." if not key else fav_label[key],
-            key=f"{K}_{fav_user}_remove_fav",
-        )
-        if remove_key and sb.button("Remove selected favourite", key=f"{K}_{fav_user}_remove_btn"):
-            try:
-                car_row = df[df["_key"] == remove_key].iloc[0]
-                save_fav(fav_user, K, car_row, add=False)
-                st.rerun()
-            except Exception as e:
-                st.error(f"Couldn't remove favourite: {e}")
-    else:
+        sb.warning("Favorites are temporarily unavailable. The car dashboard is still working. Check the favorites_gcp_service_account settings and Google Sheet sharing permissions.")
+    elif fav_df.empty:
         sb.caption("No favourites saved for this user in this dataset yet.")
+    else:
+        fav_fx = RATES.get(CUR, 1.0)
+        for fav_i, (_, fav_car) in enumerate(fav_df.iterrows()):
+            with sb.container(border=True):
+                fav_img, fav_info = sb.columns([1, 1.7], gap="small")
+                img_url = fav_car.get("image_1")
+                if isinstance(img_url, str) and img_url.startswith("http"):
+                    fav_img.image(img_url, use_container_width=True)
+                else:
+                    fav_img.caption("No photo")
+                fav_info.markdown(f"**{fav_car.get('car', 'Car listing')}**")
+                seller = str(fav_car.get("seller_name", "") or "").strip()
+                status = str(fav_car.get("ad_status", "") or "").strip()
+                if seller:
+                    fav_info.caption(seller)
+                price = pd.to_numeric(fav_car.get("price"), errors="coerce")
+                if pd.notna(price) and price > 0:
+                    fav_info.markdown(f"**{price * fav_fx:,.0f} {CUR}**")
+                else:
+                    fav_info.caption("Price on request")
+                if status:
+                    fav_info.caption(status)
+                if isinstance(fav_car.get("url"), str) and fav_car.get("url", "").startswith("http"):
+                    fav_info.link_button("Open ad ↗", fav_car["url"], width="stretch",
+                                         key=f"{K}_{fav_user}_fav_open_{fav_i}")
+                if sb.button("Remove", key=f"{K}_{fav_user}_remove_{fav_i}",
+                              width="stretch"):
+                    try:
+                        save_fav(fav_user, K, fav_car, add=False)
+                        st.rerun()
+                    except Exception as e:
+                        sb.error(f"Couldn't remove favourite: {e}")
 
     # prices are stored in USD -> show in the chosen currency
     FX = RATES.get(CUR, 1.0)
