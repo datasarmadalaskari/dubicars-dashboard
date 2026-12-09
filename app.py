@@ -306,7 +306,7 @@ def fav_worksheet():
     import gspread
     from google.oauth2.service_account import Credentials
 
-    info = dict(st.secrets["gcp_service_account"])
+    info = dict(st.secrets["favorites_gcp_service_account"])
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
