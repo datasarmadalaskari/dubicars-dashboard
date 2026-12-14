@@ -16,9 +16,9 @@ st.set_page_config(page_title="Car Market Dashboard", page_icon="🚗", layout="
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATASETS = {
-    "Chinese-spec cars (UAE)": dict(secret="drive_link", file="dubicars_chinese.xlsx",
+    "Chinese-spec cars (UAE)": dict(secret="drive_link", file="chinese_cars_combined.xlsx",
                                     kind="dubicars", currencies=["AED", "USD"],
-                                    title="🚗 Chinese-spec cars — UAE market"),
+                                    title="🚗 Chinese-spec cars — UAE market (DubiCars + Dubizzle)"),
     "Luxury cars (Canada & UAE)": dict(secret="drive_link_luxury", file="luxury_cars.xlsx",
                                        kind="luxury", currencies=["USD", "CAD", "AED"],
                                        title="Luxury cars — Canada & UAE"),
@@ -245,22 +245,69 @@ def _ratio(a, b):
 
 
 def read_dubicars(xl):
+    """Read the unified UAE Chinese-spec workbook, while remaining compatible
+    with the older DubiCars-only workbook during the transition."""
     df = pd.read_excel(xl, "listings")
-    hist = pd.read_excel(xl, "price_history") if "price_history" in xl.sheet_names \
-        else pd.DataFrame(columns=["car_id", "checked_at", "price_aed"])
-    key = "listing_id" if "listing_id" in df.columns and "listing_id" in hist.columns else "car_id"
+
+    if "price_history" in xl.sheet_names:
+        hist = pd.read_excel(xl, "price_history")
+    else:
+        hist = pd.DataFrame(
+            columns=["source", "listing_id", "checked_at", "price_aed"]
+        )
+
     col = lambda c, d=None: df[c] if c in df.columns else pd.Series(d, index=df.index)
-    df["_key"] = df[key].astype(str)
     aed, usd = _num(col("price_aed")), _num(col("price_usd"))
     aed_rate = _ratio(aed, usd) or PEG
-    df["price"] = usd.where(usd > 0, aed / aed_rate)                     # base = USD
-    df["ad_status"] = col("ad_status", "").fillna("").astype(str).str.strip().replace("", "Active")
+    df["price"] = usd.where(usd > 0, aed / aed_rate)  # base = USD
+
+    # The combined workbook uses source + listing_id as its unique ad key.
+    # Preserve the old DubiCars listing_id as a legacy key so saved favourites
+    # from the previous dashboard continue to work.
+    if "source" in df.columns and "listing_id" in df.columns:
+        df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
+        df["_legacy_key"] = df["listing_id"].astype(str).where(
+            df["source"].astype(str) == "dubicars_ae", ""
+        )
+        site_map = {"dubicars_ae": "DubiCars", "dubizzle_ae": "Dubizzle"}
+        df["site"] = df["source"].map(site_map).fillna(df["source"])
+        source_names = sorted(df["site"].dropna().astype(str).unique())
+        source = " + ".join(source_names)
+
+        if {"source", "listing_id"}.issubset(hist.columns):
+            hist_key = hist["source"].astype(str) + "|" + hist["listing_id"].astype(str)
+        elif "listing_id" in hist.columns:
+            hist_key = hist["listing_id"].astype(str)
+        elif "car_id" in hist.columns:
+            hist_key = hist["car_id"].astype(str)
+        else:
+            hist_key = pd.Series(dtype="object")
+    else:
+        # Backward compatibility for the original DubiCars workbook.
+        key = "listing_id" if "listing_id" in df.columns and "listing_id" in hist.columns else "car_id"
+        df["_key"] = df[key].astype(str)
+        df["_legacy_key"] = df[key].astype(str)
+        df["site"] = "DubiCars"
+        source = "DubiCars"
+        hist_key_col = key if key in hist.columns else (
+            "listing_id" if "listing_id" in hist.columns else "car_id"
+        )
+        hist_key = hist[hist_key_col].astype(str) if hist_key_col in hist.columns else pd.Series(dtype="object")
+
+    # Old DubiCars exports label status as ad_status; the combined workbook
+    # retains the source database's status column.
+    status_values = col("ad_status") if "ad_status" in df.columns else col("status", "")
+    df["ad_status"] = status_values.fillna("").astype(str).str.strip().replace("", "Active")
     df["market"] = "UAE"
-    df["site"] = "DubiCars"
-    h = pd.DataFrame({"_key": hist[key].astype(str),
-                      "checked_at": pd.to_datetime(hist["checked_at"], errors="coerce"),
-                      "price": _num(hist["price_aed"]) / aed_rate})
-    return df, h, {"USD": 1.0, "AED": aed_rate}, "DubiCars"
+
+    hist_dates = pd.to_datetime(hist["checked_at"], errors="coerce") if "checked_at" in hist.columns else pd.Series(dtype="datetime64[ns]")
+    hist_prices = _num(hist["price_aed"]) if "price_aed" in hist.columns else pd.Series(dtype="float64")
+    h = pd.DataFrame({
+        "_key": hist_key,
+        "checked_at": hist_dates,
+        "price": hist_prices / aed_rate,
+    })
+    return df, h, {"USD": 1.0, "AED": aed_rate}, source
 
 
 def read_luxury(xl):
@@ -289,7 +336,7 @@ def read_luxury(xl):
     return df, h, rates, src
 
 
-CACHE_VERSION = 4      # use Clean_Model and normalize the Trim column
+CACHE_VERSION = 5      # unified DubiCars + Dubizzle workbook and composite listing keys
 
 
 @st.cache_data(show_spinner="Loading...")
@@ -374,6 +421,15 @@ def load_favs(user, kind):
     }
 
 
+def favourite_mask(frame, favs):
+    """Match new composite keys and legacy DubiCars listing_id favourites."""
+    mask = frame["_key"].astype(str).isin(favs)
+    if "_legacy_key" in frame.columns:
+        legacy = frame["_legacy_key"].fillna("").astype(str)
+        mask = mask | legacy.isin(favs)
+    return mask
+
+
 def save_fav(user, kind, car, add=True):
     """Add or remove one user's favourite from the shared Google Sheet."""
     ws = fav_worksheet()
@@ -387,12 +443,17 @@ def save_fav(user, kind, car, add=True):
         raise RuntimeError("Favorites tab headers do not match the required columns.")
 
     key = str(car.get("_key", ""))
+    possible_keys = {key}
+    legacy_key = str(car.get("_legacy_key", "") or "").strip()
+    if legacy_key:
+        possible_keys.add(legacy_key)
+
     matches = []
     for row_number, row in enumerate(values[1:], start=2):
         cell = lambda name: row[col[name]] if len(row) > col[name] else ""
         if (cell("user").strip().lower() == user.lower()
                 and cell("dataset").strip() == kind
-                and cell("listing_key").strip() == key):
+                and cell("listing_key").strip() in possible_keys):
             matches.append(row_number)
 
     if add:
@@ -517,7 +578,7 @@ def render(DS):
         # connection has not been configured yet.
         favs = set()
         fav_error = str(e)
-    fav_df = df[df["_key"].isin(favs)].copy()
+    fav_df = df[favourite_mask(df, favs)].copy()
     sb.divider()
     sb.markdown(f"### ⭐ Favourites for {fav_user} ({len(fav_df)})")
     if fav_error:
@@ -804,20 +865,20 @@ def render(DS):
     )
     cars = df.sort_values(["last_seen_at", "first_seen_at"], ascending=False).copy()
     if table_view == "⭐ Favorites only":
-        cars = cars[cars["_key"].isin(favs)].copy()
+        cars = cars[favourite_mask(cars, favs)].copy()
         if cars.empty:
             st.info("No saved favourites match the current filters. Change the filters above or add a car using the ⭐ button.")
     if "days_online" not in cars.columns:
         cars["days_online"] = (cars["last_seen_at"] - cars["first_seen_at"]).dt.days
     MAX_ROWS = 3000
-    list_cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "mileage_km", "price", "seller_name",
+    list_cols = [c for c in ["image_1", "site", "make", "model", "year", "trim", "Variant", "mileage_km", "price", "seller_name",
                              "city", "market", "ad_status", "price_flag", "first_seen_at", "days_online", "url"]
                  if c in cars.columns and not (c in ("market", "site") and len(sites) < 2)]
     table_cfg = {
         "image_1": st.column_config.ImageColumn("Photo", width="small"),
         "make": "Make", "model": "Model",
         "year": st.column_config.NumberColumn("Year", format="%d"),
-        "trim": "Trim", "seller_name": "Dealer", "city": "City",
+        "trim": "Trim", "Variant": "Variant", "seller_name": "Dealer", "city": "City",
         "market": "Market", "ad_status": "Status", "site": "Site",
         "price_flag": "Price change",
         "mileage_km": st.column_config.NumberColumn("km", format="%d"),
@@ -856,7 +917,7 @@ def render(DS):
                 if isinstance(car.get("url"), str):
                     st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
             with t2:
-                is_fav = car["_key"] in favs
+                is_fav = (car["_key"] in favs or str(car.get("_legacy_key", "") or "") in favs)
                 if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
                              key=f"{K}_{fav_user}_togfav"):
                     try:
