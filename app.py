@@ -258,7 +258,7 @@ def read_dubicars(xl):
 
     col = lambda c, d=None: df[c] if c in df.columns else pd.Series(d, index=df.index)
     aed, usd = _num(col("price_aed")), _num(col("price_usd"))
-    aed_rate = _ratio(aed, usd) or PEG
+    aed_rate = PEG
     df["price"] = usd.where(usd > 0, aed / aed_rate)  # base = USD
 
     # The combined workbook uses source + listing_id as its unique ad key.
@@ -318,7 +318,7 @@ def read_luxury(xl):
     hist = read_sheet(xl, "price_history", LUX_HIST_COLS)
     df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
     usd = _num(df["price_usd"])
-    rates = {"USD": 1.0, "AED": _ratio(_num(df["price_aed"]), usd) or PEG,
+    rates = {"USD": 1.0, "AED": PEG,
              "CAD": _ratio(_num(df["price_cad"]), usd) or 1.39}
     df["price"] = usd
     df["ad_status"] = df["status"].fillna("Active").astype(str).str.strip()
@@ -336,7 +336,7 @@ def read_luxury(xl):
     return df, h, rates, src
 
 
-CACHE_VERSION = 5      # unified DubiCars + Dubizzle workbook and composite listing keys
+CACHE_VERSION = 6      # fixed AED peg and weekly grouping by make/model
 
 
 @st.cache_data(show_spinner="Loading...")
@@ -682,9 +682,10 @@ def render(DS):
     # ads online per week, by make, make + model, or individual car
     wk_by = st.radio(
         "Show weekly ads by",
-        ["Make", "Make + Model", "Car"],
+        ["Make", "Make + Model"],
+        index=1,
         horizontal=True,
-        key=f"{K}_wk_by"
+        key=f"{K}_wk_by_v2"
     )
     wdf = daily.assign(week=daily["day"].dt.to_period("W").dt.start_time)
 
@@ -693,7 +694,6 @@ def render(DS):
     group_cols = {
         "Make": ["make"],
         "Make + Model": ["make", "model"],
-        "Car": ["car"]
     }[wk_by]
 
     pv = wdf.groupby(group_cols + ["week"])["_key"].nunique().unstack("week", fill_value=0)
@@ -722,22 +722,33 @@ def render(DS):
         st.caption("The latest week is up to today, so its count can still change.")
 
     rate_cur = CUR if CUR != "USD" else next(c for c in DS["currencies"] if c != "USD")
-    file_rate = RATES.get(rate_cur, 1.0)
-    lr = live_rate(rate_cur)
     pegged = rate_cur == "AED"
-    if lr:
-        rate, when, src = lr
-        diff = (file_rate / rate - 1) * 100
-        k[4].metric("1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}", f"today {rate:.4f} ({diff:+.2f}%)",
-                    delta_color="off",
-                    help=f"Rate used in our data: {file_rate:.4f} {rate_cur}"
-                         + (" (UAE fixed peg - the AED is pegged to the USD, so the difference is ~0)."
-                            if pegged else " (the scraper's rate at the time it saved the prices).")
-                         + f" Market rate today from {src} ({when}).")
+    if pegged:
+        # The dashboard uses the agreed fixed conversion for AED everywhere.
+        file_rate = PEG
+        k[4].metric(
+            "1 USD =", f"{PEG:.2f} AED", "UAE fixed peg",
+            delta_color="off",
+            help="Fixed AED conversion used throughout this dashboard: 1 USD = 3.67 AED."
+        )
     else:
-        k[4].metric("1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}",
-                    "UAE fixed peg" if pegged else "rate used in our data", delta_color="off",
-                    help="Today's market rate couldn't be loaded right now.")
+        file_rate = RATES.get(rate_cur, 1.0)
+        lr = live_rate(rate_cur)
+        if lr:
+            rate, when, src = lr
+            diff = (file_rate / rate - 1) * 100
+            k[4].metric(
+                "1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}",
+                f"today {rate:.4f} ({diff:+.2f}%)", delta_color="off",
+                help=f"Rate used in our data: {file_rate:.4f} {rate_cur}. "
+                     + f"Market rate today from {src} ({when})."
+            )
+        else:
+            k[4].metric(
+                "1 USD =", f"{file_rate:.4f}".rstrip("0").rstrip(".") + f" {rate_cur}",
+                "rate used in our data", delta_color="off",
+                help="Today's market rate couldn't be loaded right now."
+            )
 
     # ------------------------------------------------------------------ description search
     q = st.text_input("🔎 Search in the ad descriptions",
