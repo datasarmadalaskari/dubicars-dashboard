@@ -594,6 +594,39 @@ def car_panel(car, daily, cur):
             st.write(desc)
 
 
+@st.dialog("Car details", width="large", position="right")
+def car_dialog(car_key, K):
+    """Pop-up with one car's details (opened by a View button)."""
+    data = st.session_state.get(f"{K}_exp_data")
+    if not data:
+        st.warning("Reload the page and try again.")
+        return
+    df, daily, cur = data["df"], data["daily"], data["cur"]
+    rows = df[df["_key"] == car_key]
+    if rows.empty:
+        st.warning("This car is not in the current filters.")
+        return
+    car = rows.iloc[0]
+    hp = daily[daily["_key"] == car_key].dropna(subset=["price"]).sort_values("day")
+    change = None
+    if len(hp) >= 2 and hp["price"].iloc[0]:
+        change = (hp["price"].iloc[-1] / hp["price"].iloc[0] - 1) * 100
+    km_v = pd.to_numeric(car.get("mileage_km"), errors="coerce")
+    days = None
+    if pd.notna(car.get("first_seen_at")) and pd.notna(car.get("last_seen_at")):
+        days = (car["last_seen_at"] - car["first_seen_at"]).days
+    p = car.get("price")
+
+    k = st.columns(3)
+    k[0].metric(f"Price ({cur})", f"{p:,.0f}" if pd.notna(p) else "—",
+                f"{change:+.1f}% since first seen" if change is not None else None,
+                delta_color="inverse")
+    k[1].metric("Mileage", f"{km_v:,.0f} km" if pd.notna(km_v) else "—")
+    k[2].metric("Days online", f"{days:,}" if days is not None else "—")
+    st.divider()
+    car_panel(car, daily, cur)
+
+
 # ------------------------------------------------------------------ one tab per dataset
 def render(DS):
     # ------------------------------------------------------------------ dataset
@@ -930,6 +963,7 @@ def render(DS):
     # ------------------------------------------------------------------ price explorer
     st.subheader("📈 Price explorer")
     st.caption("Uses the side-panel filters: make, model, year, color, mileage, site and status.")
+    st.session_state[f"{K}_exp_data"] = {"df": df, "daily": daily, "cur": CUR}
     xc = st.selectbox("Chart", EXPLORER_CHARTS, key=f"{K}_exp_chart")
     xfig = explorer_chart(df.drop_duplicates("_key"), daily, CUR, xc)
     if xfig is None:
@@ -946,6 +980,30 @@ def render(DS):
                     st.markdown("#### 🔎 Selected car")
                     car_panel(df[df["_key"] == keys[0]].iloc[0], daily, CUR)
                     st.divider()
+
+    # cars table: click View to open the car's details
+    st.markdown("#### Cars in this selection")
+    ob = df.dropna(subset=["year", "price"]).drop_duplicates("_key")
+    q1 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.25))
+    q3 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.75))
+    iqr = q3 - q1
+    out_keys = set(ob.loc[(ob["price"] < q1 - 1.5 * iqr) | (ob["price"] > q3 + 1.5 * iqr), "_key"])
+    tbl = df.drop_duplicates("_key").sort_values("price", ascending=False).head(50)
+    hdr = st.columns([1, 3, 2, 1, 2, 2, 2])
+    for c, t in zip(hdr, ["", "Car", "Site", "Year", f"Price ({CUR})", "km", "Flag"]):
+        c.markdown(f"**{t}**")
+    for i, (_, r) in enumerate(tbl.iterrows()):
+        cols = st.columns([1, 3, 2, 1, 2, 2, 2])
+        if cols[0].button("View", key=f"{K}_view_{i}"):
+            car_dialog(r["_key"], K)
+        cols[1].write(str(r.get("car", "")))
+        cols[2].write(str(r.get("site", "")))
+        cols[3].write(str(int(r["year"])) if pd.notna(r.get("year")) else "—")
+        cols[4].write(f"{r['price']:,.0f}" if pd.notna(r.get("price")) else "—")
+        km_v = pd.to_numeric(r.get("mileage_km"), errors="coerce")
+        cols[5].write(f"{km_v:,.0f}" if pd.notna(km_v) else "—")
+        cols[6].write("⚠ outlier" if r["_key"] in out_keys else "")
+    st.caption("Top 50 by price in the current selection.")
 
     st.divider()
 
