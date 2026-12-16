@@ -666,7 +666,6 @@ def render(DS):
     # ------------------------------------------------------------------ filters (side panel)
     sb = st.sidebar
     K = DS["kind"]
-    car_box = sb.container()          # car details appear here (top of the sidebar)
     sb.markdown("### Filters")
     df["model_t"] = df["model"].fillna("").astype(str).str.strip()
     markets = sorted(m for m in df["market"].dropna().unique() if m)
@@ -975,35 +974,10 @@ def render(DS):
             sel = xev.selection if xev is not None else {}
             pts = sel.get("points", []) if sel else []
             keys = [p["customdata"][0] for p in pts if p.get("customdata")]
-            if keys:
-                with car_box:
-                    st.markdown("#### 🔎 Selected car")
-                    car_panel(df[df["_key"] == keys[0]].iloc[0], daily, CUR)
-                    st.divider()
-
-    # cars table: click View to open the car's details
-    st.markdown("#### Cars in this selection")
-    ob = df.dropna(subset=["year", "price"]).drop_duplicates("_key")
-    q1 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.25))
-    q3 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.75))
-    iqr = q3 - q1
-    out_keys = set(ob.loc[(ob["price"] < q1 - 1.5 * iqr) | (ob["price"] > q3 + 1.5 * iqr), "_key"])
-    tbl = df.drop_duplicates("_key").sort_values("price", ascending=False).head(50)
-    hdr = st.columns([1, 3, 2, 1, 2, 2, 2])
-    for c, t in zip(hdr, ["", "Car", "Site", "Year", f"Price ({CUR})", "km", "Flag"]):
-        c.markdown(f"**{t}**")
-    for i, (_, r) in enumerate(tbl.iterrows()):
-        cols = st.columns([1, 3, 2, 1, 2, 2, 2])
-        if cols[0].button("View", key=f"{K}_view_{i}"):
-            car_dialog(r["_key"], K)
-        cols[1].write(str(r.get("car", "")))
-        cols[2].write(str(r.get("site", "")))
-        cols[3].write(str(int(r["year"])) if pd.notna(r.get("year")) else "—")
-        cols[4].write(f"{r['price']:,.0f}" if pd.notna(r.get("price")) else "—")
-        km_v = pd.to_numeric(r.get("mileage_km"), errors="coerce")
-        cols[5].write(f"{km_v:,.0f}" if pd.notna(km_v) else "—")
-        cols[6].write("⚠ outlier" if r["_key"] in out_keys else "")
-    st.caption("Top 50 by price in the current selection.")
+            # open the car's details when a point is clicked (once per new click)
+            if keys and keys[0] != st.session_state.get(f"{K}_last_pt"):
+                st.session_state[f"{K}_last_pt"] = keys[0]
+                car_dialog(keys[0], K)
 
     st.divider()
 
