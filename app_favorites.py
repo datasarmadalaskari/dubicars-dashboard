@@ -537,6 +537,63 @@ def explorer_chart(ads, daily, cur, chart):
     return fig
 
 
+def car_panel(car, daily, cur):
+    """Car details shown in the sidebar: photo, link, facts, price history, description."""
+    title = f"### {car.get('car', '')}"
+    if isinstance(car.get("trim"), str) and car["trim"]:
+        title += f" · {car['trim']}"
+    st.markdown(title)
+    p = car.get("price")
+    price_txt = f"{p:,.0f} {cur}" if pd.notna(p) else "Price on request"
+    st.markdown(f"**{price_txt}** · {car.get('ad_status', '')}")
+
+    imgs = [car.get(c) for c in ("image_1", "image_2")]
+    imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
+    if imgs:
+        st.image(imgs[0], width="stretch")
+    if isinstance(car.get("url"), str):
+        st.link_button("Open the ad ↗", car["url"], width="stretch")
+
+    facts = [("Make", "make"), ("Model", "model"), ("Year", "year"), ("Condition", "condition"),
+             ("km", "mileage_km"), ("Specs", "regional_specs"), ("Body", "body_type"),
+             ("Fuel", "fuel_type"), ("Gearbox", "transmission"), ("Engine", "engine_band"),
+             ("Colour", "exterior_colour"), ("Dealer", "seller_name"), ("Site", "site"),
+             ("City", "city"), ("First seen", "first_seen_at"), ("Last seen", "last_seen_at")]
+    lines = []
+    for label, c in facts:
+        if c not in car.index:
+            continue
+        v = car[c]
+        if pd.isna(v) or str(v).strip() in ("", "nan"):
+            continue
+        if c == "year":
+            s = str(int(v))
+        elif isinstance(v, pd.Timestamp):
+            s = f"{v:%d %b %Y}"
+        elif isinstance(v, float) and v.is_integer():
+            s = f"{int(v):,}"
+        else:
+            s = str(v)
+        lines.append(f"- **{label}:** {s}")
+    if lines:
+        st.markdown("\n".join(lines))
+
+    hp = daily[daily["_key"] == car["_key"]].dropna(subset=["price"])
+    if hp["price"].nunique() > 1:
+        fig = px.line(hp, x="day", y="price", markers=False)
+        fig.update_layout(height=220, margin=dict(l=0, r=0, t=30, b=0), title=f"Price history ({cur})")
+        fig.update_xaxes(title=None)
+        fig.update_yaxes(title=None, tickformat=",.0f")
+        st.plotly_chart(fig, width="stretch")
+    elif len(hp):
+        st.caption(f"Price has not changed since {hp['day'].min():%d %b %Y}.")
+
+    desc = car.get("description")
+    if isinstance(desc, str) and desc.strip():
+        with st.expander("Description"):
+            st.write(desc)
+
+
 # ------------------------------------------------------------------ one tab per dataset
 def render(DS):
     # ------------------------------------------------------------------ dataset
@@ -576,6 +633,7 @@ def render(DS):
     # ------------------------------------------------------------------ filters (side panel)
     sb = st.sidebar
     K = DS["kind"]
+    car_box = sb.container()          # car details appear here (top of the sidebar)
     sb.markdown("### Filters")
     df["model_t"] = df["model"].fillna("").astype(str).str.strip()
     markets = sorted(m for m in df["market"].dropna().unique() if m)
@@ -879,6 +937,32 @@ def render(DS):
     else:
         xfig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0), legend_title=None)
         st.plotly_chart(xfig, width="stretch")
+
+    if xc == "Price box plot by model year":
+        ob = df.dropna(subset=["year", "price"]).drop_duplicates("_key").copy()
+        q1 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.25))
+        q3 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.75))
+        iqr = q3 - q1
+        out = ob[(ob["price"] < q1 - 1.5 * iqr) | (ob["price"] > q3 + 1.5 * iqr)]
+        out = out.sort_values("price", ascending=False).reset_index(drop=True)
+        st.markdown(f"**{len(out)} outlier ads** (price outside 1.5 × IQR of their model year). "
+                    "Click a row to see its details in the sidebar.")
+        if not out.empty:
+            ocols = [c for c in ["car", "site", "year", "price", "mileage_km", "ad_status",
+                                 "seller_name", "url"] if c in out.columns]
+            ev2 = st.dataframe(out[ocols], hide_index=True, width="stretch", height=300,
+                               on_select="rerun", selection_mode="single-row",
+                               key=f"{K}_outlier_tbl",
+                               column_config={
+                                   "price": st.column_config.NumberColumn(f"Price ({CUR})", format="%d"),
+                                   "mileage_km": st.column_config.NumberColumn("km", format="%d"),
+                                   "url": st.column_config.LinkColumn("Ad", display_text="open")})
+            sel2 = ev2.selection.rows if ev2 is not None else []
+            if sel2:
+                with car_box:
+                    st.markdown("#### 🔎 Selected car")
+                    car_panel(out.iloc[sel2[0]], daily, CUR)
+                    st.divider()
 
     st.divider()
 
