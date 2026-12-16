@@ -524,7 +524,7 @@ def explorer_chart(ads, daily, cur, chart):
 
     if chart == "Price box plot by model year":
         b_ = ads.dropna(subset=["year", "price"]).assign(year=lambda x: x["year"].astype(int).astype(str))
-        fig = px.box(b_, x="year", y="price", points="outliers")
+        fig = px.box(b_, x="year", y="price", points="outliers", hover_data=["_key"])
         fig.update_xaxes(title="Model year")
         fig.update_yaxes(title=f"Price ({cur})", tickformat=",.0f")
         return fig
@@ -936,32 +936,15 @@ def render(DS):
         st.info("Not enough data for this chart (it needs dates, mileage or model years).")
     else:
         xfig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0), legend_title=None)
-        st.plotly_chart(xfig, width="stretch")
-
-    if xc == "Price box plot by model year":
-        ob = df.dropna(subset=["year", "price"]).drop_duplicates("_key").copy()
-        q1 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.25))
-        q3 = ob.groupby("year")["price"].transform(lambda s: s.quantile(0.75))
-        iqr = q3 - q1
-        out = ob[(ob["price"] < q1 - 1.5 * iqr) | (ob["price"] > q3 + 1.5 * iqr)]
-        out = out.sort_values("price", ascending=False).reset_index(drop=True)
-        st.markdown(f"**{len(out)} outlier ads** (price outside 1.5 × IQR of their model year). "
-                    "Click a row to see its details in the sidebar.")
-        if not out.empty:
-            ocols = [c for c in ["car", "site", "year", "price", "mileage_km", "ad_status",
-                                 "seller_name", "url"] if c in out.columns]
-            ev2 = st.dataframe(out[ocols], hide_index=True, width="stretch", height=300,
-                               on_select="rerun", selection_mode="single-row",
-                               key=f"{K}_outlier_tbl",
-                               column_config={
-                                   "price": st.column_config.NumberColumn(f"Price ({CUR})", format="%d"),
-                                   "mileage_km": st.column_config.NumberColumn("km", format="%d"),
-                                   "url": st.column_config.LinkColumn("Ad", display_text="open")})
-            sel2 = ev2.selection.rows if ev2 is not None else []
-            if sel2:
+        xev = st.plotly_chart(xfig, width="stretch", on_select="rerun", key=f"{K}_exp_plot")
+        if xc == "Price box plot by model year":
+            sel = xev.selection if xev is not None else {}
+            pts = sel.get("points", []) if sel else []
+            keys = [p["customdata"][0] for p in pts if p.get("customdata")]
+            if keys:
                 with car_box:
                     st.markdown("#### 🔎 Selected car")
-                    car_panel(out.iloc[sel2[0]], daily, CUR)
+                    car_panel(df[df["_key"] == keys[0]].iloc[0], daily, CUR)
                     st.divider()
 
     st.divider()
