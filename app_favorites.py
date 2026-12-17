@@ -623,6 +623,27 @@ def car_dialog(car_key, K):
                 delta_color="inverse")
     k[1].metric("Mileage", f"{km_v:,.0f} km" if pd.notna(km_v) else "—")
     k[2].metric("Days online", f"{days:,}" if days is not None else "—")
+    fav_user = st.session_state.get("fav_user", "")
+    try:
+        favs = load_favs(fav_user, K)
+    except Exception:
+        favs = set()
+    is_fav = car_key in favs or str(car.get("_legacy_key", "") or "") in favs
+    if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites", key=f"{K}_dlg_fav"):
+        try:
+            save_fav(fav_user, K, car, add=not is_fav)
+            if not is_fav:
+                try:
+                    send_favorite_email(fav_user, car, cur)
+                    st.session_state["fav_email_notice"] = f"Confirmation email sent to {fav_user}."
+                except Exception as email_error:
+                    st.session_state["fav_email_notice"] = (
+                        f"Car saved, but the confirmation email could not be sent: {email_error}")
+            else:
+                st.session_state["fav_email_notice"] = "Car removed from Favorites."
+            st.rerun()
+        except Exception as e:
+            st.error(f"Couldn't update favourite: {e}")
     st.divider()
     car_panel(car, daily, cur)
 
@@ -1049,7 +1070,7 @@ def render(DS):
 
     # ------------------------------------------------------------------ car list + details
     st.divider()
-    st.subheader("🚘 Cars — click a row to see its details")
+    st.subheader("🚘 Cars — tick View to open a car")
     table_view = st.radio(
         "Show in this table",
         ["All cars", "⭐ Favorites only"],
@@ -1080,99 +1101,30 @@ def render(DS):
         "days_online": st.column_config.NumberColumn("Days online"),
         "url": st.column_config.LinkColumn("Ad", display_text="open")}
     shown = cars.head(MAX_ROWS).reset_index(drop=True)
-    try:
-        ev = st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
-                          column_config=table_cfg, on_select="rerun",
-                          selection_mode="single-row", key=f"{DS['kind']}_cars_table")
-        sel = ev.selection.rows if ev is not None else []
-    except TypeError:                                   # older Streamlit: no row clicks
-        st.dataframe(shown[list_cols], hide_index=True, width="stretch", height=420,
-                     column_config=table_cfg)
-        sel = []
+    edit_df = shown[list_cols].assign(View=False)[["View"] + list_cols]
+    ed = st.data_editor(
+        edit_df,
+        hide_index=True,
+        width="stretch",
+        height=420,
+        disabled=list_cols,
+        column_config={
+            "View": st.column_config.CheckboxColumn("View", help="Tick to open this car's details"),
+            **table_cfg,
+        },
+        key=f"{K}_cars_editor",
+    )
+    ticked_all = list(ed.index[ed["View"].astype(bool)])
+    if not ticked_all:
+        st.session_state[f"{K}_last_view"] = None
+    ticked = [i for i in ticked_all if shown.loc[i, "_key"] != st.session_state.get(f"{K}_last_view")]
+    if ticked:
+        ck = shown.loc[ticked[0], "_key"]
+        st.session_state[f"{K}_last_view"] = ck
+        car_dialog(ck, K)
     st.caption(f"{len(cars):,} car(s) with the filters above"
                + (f" - showing the latest {MAX_ROWS:,}" if len(cars) > MAX_ROWS else "")
-               + ". Click the box at the start of a row to open the car.")
-
-    if sel:
-        car = shown.iloc[sel[0]]
-        with st.container(border=True):
-            imgs = [car.get(c) for c in ("image_1", "image_2", "image_3")]
-            imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
-            t1, t2 = st.columns([1.2, 2], gap="large")
-            with t1:
-                if imgs:
-                    st.image(imgs[0], width="stretch")
-                    if len(imgs) > 1:
-                        for col, u in zip(st.columns(len(imgs) - 1), imgs[1:]):
-                            col.image(u, width="stretch")
-                else:
-                    st.info("No photo for this ad.")
-                if isinstance(car.get("url"), str):
-                    st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
-            with t2:
-                is_fav = (car["_key"] in favs or str(car.get("_legacy_key", "") or "") in favs)
-                if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
-                             key=f"{K}_{fav_user}_togfav"):
-                    try:
-                        save_fav(fav_user, K, car, add=not is_fav)
-                        if not is_fav:
-                            try:
-                                send_favorite_email(fav_user, car, CUR)
-                                st.session_state["fav_email_notice"] = f"Confirmation email sent to {fav_user}."
-                            except Exception as email_error:
-                                st.session_state["fav_email_notice"] = (
-                                    f"Car saved, but the confirmation email could not be sent: {email_error}"
-                                )
-                        else:
-                            st.session_state["fav_email_notice"] = "Car removed from Favorites."
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Couldn't update favourite ({type(e).__name__}): {e!r}")
-                        st.exception(e)
-                st.markdown(f"### {car['car']}" + (f" · {car['trim']}" if isinstance(car.get('trim'), str)
-                                                    and car['trim'] else ""))
-                p = car.get("price")
-                st.markdown(f"**{money(p) if pd.notna(p) else 'Price on request'}** · "
-                            f"{car.get('ad_status', '')}")
-                facts = [("Make", "make"), ("Model", "model"), ("Year", "year"),
-                         ("Condition", "condition"), ("km", "mileage_km"),
-                         ("Specs", "regional_specs"), ("Body", "body_type"), ("Fuel", "fuel_type"),
-                         ("Gearbox", "transmission"), ("Drive", "drivetrain"),
-                         ("Engine", "engine_band"), ("Cylinders", "cylinders"),
-                         ("Horsepower", "horsepower"), ("Doors", "doors"), ("Seats", "seats"),
-                         ("Colour", "exterior_colour"), ("Interior", "interior_colour"),
-                         ("Dealer", "seller_name"), ("Seller type", "seller_type"),
-                         ("City", "city"), ("Site", "site"), ("Market", "market"),
-                         ("First seen", "first_seen_at"), ("Last seen", "last_seen_at"),
-                         ("Days online", "days_online"), ("Removed on", "removed_at"),
-                         ("Price changes", "price_change_count"), ("Note", "note")]
-                def fmt(v):
-                    if isinstance(v, pd.Timestamp):
-                        return f"{v:%d %b %Y}"
-                    if isinstance(v, float) and v.is_integer():
-                        return f"{int(v):,}"
-                    return str(v)
-                rows = [(lab, str(int(car[c])) if c == "year" else fmt(car[c])) for lab, c in facts
-                        if c in car.index and pd.notna(car[c]) and str(car[c]).strip() not in ("", "nan")]
-                half = (len(rows) + 1) // 2
-                for col, part in zip(st.columns(2), (rows[:half], rows[half:])):
-                    col.markdown("\n".join(f"- **{a}:** {b}" for a, b in part))
-            hp = daily[daily["_key"] == car["_key"]].dropna(subset=["price"])
-            if hp["price"].nunique() > 1:
-                fig = px.line(hp, x="day", y="price", markers=False)
-                fig.update_layout(height=220, margin=dict(l=0, r=0, t=30, b=0),
-                                  title=f"Price history ({CUR})")
-                fig.update_xaxes(title=None)
-                fig.update_yaxes(title=None, tickformat=",.0f")
-                st.plotly_chart(fig, width="stretch")
-            elif len(hp):
-                st.caption(f"Price has not changed since {hp['day'].min():%d %b %Y}.")
-            desc = car.get("description")
-            if isinstance(desc, str) and desc.strip():
-                with st.expander("Description", expanded=True):
-                    st.write(desc)
-            else:
-                st.caption("No description for this ad yet.")
+               + ". Tick View to open a car's details.")
 
     # Favourites are shown through the All cars / Favorites only selector
     # above the main Cars table, so the dashboard keeps a single listings table.
