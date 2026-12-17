@@ -550,7 +550,7 @@ def car_panel(car, daily, cur):
     imgs = [car.get(c) for c in ("image_1", "image_2")]
     imgs = [u for u in imgs if isinstance(u, str) and u.startswith("http")]
     if imgs:
-        st.image(imgs[0], width=280)
+        st.image(imgs[0], width=480)
     if isinstance(car.get("url"), str):
         st.link_button("Open the ad ↗", car["url"], width="stretch")
 
@@ -594,7 +594,7 @@ def car_panel(car, daily, cur):
             st.write(desc)
 
 
-@st.dialog("Car details", width="small", position="right")
+@st.dialog("Car details", width="large", position="right")
 def car_dialog(car_key, K):
     """Pop-up with one car's details (opened by a View button)."""
     data = st.session_state.get(f"{K}_exp_data")
