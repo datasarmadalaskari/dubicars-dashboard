@@ -594,6 +594,31 @@ def car_panel(car, daily, cur):
             st.write(desc)
 
 
+def compare_sites_chart(ads, daily, cur, chart):
+    """Same car across sites: one row per ad, with its site."""
+    if ads.empty or ads["site"].nunique() < 2:
+        return None
+    if chart == "Median price per site over time":
+        dd = daily[daily["_key"].isin(ads["_key"])].merge(ads[["_key", "site"]], on="_key")
+        dd["month"] = dd["day"].dt.to_period("M").dt.start_time
+        per = dd.sort_values("day").groupby(["_key", "site", "month"])["price"].last().reset_index()
+        line = per.groupby(["site", "month"])["price"].median().reset_index()
+        fig = px.line(line, x="month", y="price", color="site", markers=True)
+        fig.update_xaxes(title=None)
+        fig.update_yaxes(title=f"Median price ({cur})", tickformat=",.0f")
+        return fig
+    if chart == "Price spread per site (box)":
+        fig = px.box(ads.dropna(subset=["price"]), x="site", y="price", color="site", points="all")
+        fig.update_xaxes(title=None)
+        fig.update_yaxes(title=f"Price ({cur})", tickformat=",.0f")
+        return fig
+    g = ads.dropna(subset=["price"]).groupby("site")["price"].agg(median="median", cars="count").reset_index()
+    fig = px.bar(g, x="site", y="median", text="cars", hover_data={"cars": True})
+    fig.update_xaxes(title=None)
+    fig.update_yaxes(title=f"Median price ({cur})", tickformat=",.0f")
+    return fig
+
+
 @st.dialog("Car details", width="large", position="right")
 def car_dialog(car_key, K):
     """Pop-up with one car's details (opened by a View button)."""
@@ -999,6 +1024,22 @@ def render(DS):
             if keys and keys[0] != st.session_state.get(f"{K}_last_pt"):
                 st.session_state[f"{K}_last_pt"] = keys[0]
                 car_dialog(keys[0], K)
+
+    # ------------------------------------------------------------------ compare sites (same car)
+    st.subheader("⚖️ Compare sites: same car")
+    st.caption("Pick one make and model in the side panel, then compare its price across sites. "
+               "Leave Site empty to include all sites.")
+    cars_now = df.drop_duplicates("_key")
+    if cars_now["model_t"].nunique() > 1 or cars_now["make"].nunique() > 1:
+        st.warning("Pick one make and one model in the side panel, so you compare the same car.")
+    sc = st.radio("Compare", ["Median price per site over time", "Price spread per site (box)",
+                              "Current price per site"], horizontal=True, key=f"{K}_cmp_chart")
+    cfig = compare_sites_chart(cars_now, daily, CUR, sc)
+    if cfig is None:
+        st.info("Not enough data to compare: the same car needs to be listed on more than one site.")
+    else:
+        cfig.update_layout(height=420, margin=dict(l=0, r=0, t=10, b=0), legend_title=None)
+        st.plotly_chart(cfig, width="stretch")
 
     st.divider()
 
