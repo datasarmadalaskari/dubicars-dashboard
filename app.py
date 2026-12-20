@@ -675,26 +675,45 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         left, right = st.columns([3, 2], gap="large")
         with left:
             st.subheader(chart_title)
-            fig = px.line(
+            # Combo chart: median asking price as bars + listing count as a line.
+            # A secondary y-axis keeps USD prices and listing counts readable together.
+            fig = px.bar(
                 summary,
                 x=group_field,
                 y="median_price",
-                markers=True,
-                text="median_price",
+                color=group_field,
+                text_auto=",.0f",
                 hover_data=["listings", "min_price", "max_price"],
             )
-            fig.update_traces(
-                texttemplate="%{y:,.0f}",
+            fig.add_scatter(
+                x=summary[group_field],
+                y=summary["listings"],
+                name="Number of listings",
+                mode="lines+markers+text",
+                text=summary["listings"].map(lambda value: f"{value:,}"),
                 textposition="top center",
-                line=dict(width=3),
-                marker=dict(size=10),
+                line=dict(width=3, color="#f4a261"),
+                marker=dict(size=10, color="#f4a261"),
+                yaxis="y2",
+                hovertemplate=(
+                    "Website / Model: %{x}<br>"
+                    "Number of listings: %{y:,}<extra></extra>"
+                ),
             )
             fig.update_layout(
                 height=390,
-                showlegend=False,
-                margin=dict(l=0, r=0, t=35, b=0),
+                showlegend=True,
+                legend=dict(orientation="h", y=1.12, x=0),
+                margin=dict(l=0, r=45, t=45, b=0),
                 xaxis_title=None,
-                yaxis_title=f"Median price ({currency})",
+                yaxis=dict(title=f"Median price ({currency})"),
+                yaxis2=dict(
+                    title="Number of listings",
+                    overlaying="y",
+                    side="right",
+                    showgrid=False,
+                    rangemode="tozero",
+                ),
             )
             st.plotly_chart(fig, use_container_width=True)
         with right:
