@@ -776,39 +776,6 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     )
                     st.plotly_chart(trend_fig, use_container_width=True)
 
-                # Count each unique listing once per month and website.
-                # `monthly_listing` already keeps only the last snapshot for
-                # each listing/month, preventing repeated snapshots inflating counts.
-                monthly_counts = (
-                    monthly_listing.groupby(["month", "site"], as_index=False)
-                    .agg(listings_count=("_key", "nunique"))
-                )
-                if not monthly_counts.empty:
-                    st.subheader("Monthly number of cars listed by website")
-                    count_fig = px.line(
-                        monthly_counts,
-                        x="month",
-                        y="listings_count",
-                        color="site",
-                        markers=True,
-                        text="listings_count",
-                    )
-                    count_fig.update_traces(
-                        textposition="top center",
-                        hovertemplate=(
-                            "Website: %{fullData.name}<br>"
-                            "Month: %{x|%b %Y}<br>"
-                            "Listed cars: %{y:,}<extra></extra>"
-                        ),
-                    )
-                    count_fig.update_layout(
-                        height=350,
-                        margin=dict(l=0, r=0, t=20, b=0),
-                        yaxis_title="Number of unique listed cars",
-                        xaxis_title=None,
-                        legend_title="Website",
-                    )
-                    st.plotly_chart(count_fig, use_container_width=True)
         else:
             st.caption(
                 "Tip: choose multiple Clean Models to compare different models. "
