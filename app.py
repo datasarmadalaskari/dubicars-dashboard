@@ -483,6 +483,11 @@ def render_model_comparison(df, daily, dataset_kind, currency):
             "Compare clean Make/Model combinations, or compare the same model "
             "across listing websites. No need to select individual cars."
         )
+        st.caption(
+            "This comparison uses the listings that remain after applying the "
+            "dashboard filters in the sidebar. Clear those filters to compare "
+            "the wider dataset."
+        )
 
         available_makes = sorted(
             x for x in df["make"].dropna().astype(str).str.strip().unique() if x
@@ -539,7 +544,10 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 key=f"{dataset_kind}_compare_years",
             )
         with f2:
-            site_options = sorted(x for x in scoped["site"].dropna().astype(str).unique() if x)
+            site_options = sorted(
+                x for x in scoped.get("site", pd.Series("", index=scoped.index))
+                .dropna().astype(str).unique() if x
+            )
             selected_sites = st.multiselect(
                 "Websites (optional)", site_options,
                 key=f"{dataset_kind}_compare_sites",
@@ -580,6 +588,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         if comparison_type == "Compare one model across websites":
             if len(selected_models) != 1 or len(selected_makes) != 1:
                 st.warning("For this view, select exactly one Clean Make and one Clean Model.")
+                return
+            if "site" not in current.columns:
+                st.warning("Website information is not available in this dataset.")
                 return
             group_field = "site"
             chart_title = "Same model — median price by website"
@@ -648,12 +659,23 @@ def render_model_comparison(df, daily, dataset_kind, currency):
             keys = set(current["_key"].astype(str))
             trend_base = daily[daily["_key"].astype(str).isin(keys)].copy()
             if not trend_base.empty:
+                # `daily` is a price-history table and intentionally contains
+                # car/make/model but not site. Bring the website label from the
+                # current listings table using the stable composite listing key.
+                site_lookup = current[["_key", "site"]].drop_duplicates("_key")
+                trend_base = trend_base.merge(site_lookup, on="_key", how="left")
                 trend_base["month"] = trend_base["day"].dt.to_period("M").dt.start_time
-                trend = (
+
+                # Last observed price for each listing in each month, then
+                # median across unique listings. This avoids snapshot inflation.
+                monthly_listing = (
                     trend_base.sort_values("day")
-                    .groupby(["_key", "month", "car", "site"], as_index=False)
-                    .last()
-                    .groupby(["month", "site"], as_index=False)["price"].median()
+                    .groupby(["_key", "month"], as_index=False)
+                    .tail(1)
+                )
+                trend = (
+                    monthly_listing.groupby(["month", "site"], as_index=False)["price"]
+                    .median()
                 )
                 if not trend.empty and trend["month"].nunique() > 1:
                     st.subheader("Monthly median price trend by website")
