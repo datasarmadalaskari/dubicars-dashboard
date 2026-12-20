@@ -34,6 +34,139 @@ st.markdown("""<style>
 [data-testid="stMetricValue"] {font-size: 2rem;}
 </style>""", unsafe_allow_html=True)
 
+# Comparison state is session-based: selections remain while the user navigates
+# between Explorer and Comparison View in the same Streamlit session.
+if "compare_cars" not in st.session_state:
+    st.session_state.compare_cars = []
+if "show_comparison" not in st.session_state:
+    st.session_state.show_comparison = False
+MAX_COMPARE = 4
+
+
+def _comparison_view(df, daily, dataset_kind, currency, money_formatter):
+    """Render the comparison workspace without leaving the current dashboard."""
+    selected = st.session_state.compare_cars
+    st.title("⚖️ Vehicle Comparison")
+    if st.button("← Back to Vehicle Explorer", key=f"{dataset_kind}_back_explorer"):
+        st.session_state.show_comparison = False
+        st.rerun()
+
+    if not selected:
+        st.info("No vehicles selected. Return to Vehicle Explorer and add at least two cars.")
+        return
+
+    # Selections are scoped to the active dataset to avoid comparing unlike markets.
+    selected = [x for x in selected if x.get("dataset") == dataset_kind]
+    st.session_state.compare_cars = selected
+    if len(selected) < 2:
+        st.info("Select at least two vehicles to compare.")
+        return
+
+    if any(x.get("currency") != currency for x in selected):
+        st.warning(
+            "The selected vehicles were saved in a different currency. "
+            "Go back to Explorer, clear the comparison, and select them again "
+            "using the same currency."
+        )
+        if st.button("Clear comparison", key=f"{dataset_kind}_clear_currency"):
+            st.session_state.compare_cars = []
+            st.rerun()
+        return
+
+    tab_selected, tab_market = st.tabs(["Selected Vehicles", "Market Comparison"])
+
+    with tab_selected:
+        st.subheader("Your selected listings")
+        cards = st.columns(len(selected))
+        for col, car in zip(cards, selected):
+            with col:
+                if car.get("image_1"):
+                    st.image(car["image_1"], use_container_width=True)
+                st.markdown(f"**{car.get('car', 'Vehicle')}**")
+                st.caption(f"{car.get('site', '')} · {car.get('market', '')}")
+                st.metric("Price", money_formatter(car.get("price")))
+                if car.get("url"):
+                    st.link_button("Open listing ↗", car["url"], use_container_width=True)
+
+        fields = [
+            ("Make", "make"), ("Model", "model"), ("Year", "year"),
+            ("Trim", "trim"), ("Mileage (km)", "mileage_km"),
+            ("Condition", "condition"), ("Regional specs", "regional_specs"),
+            ("Body type", "body_type"), ("Fuel", "fuel_type"),
+            ("Transmission", "transmission"), ("Drivetrain", "drivetrain"),
+            ("Horsepower", "horsepower"), ("Exterior colour", "exterior_colour"),
+            ("Seller", "seller_name"), ("Site", "site"), ("Market", "market"),
+            ("Status", "ad_status"),
+        ]
+        rows = []
+        for label, field in fields:
+            vals = [car.get(field) for car in selected]
+            if any(pd.notna(v) and str(v).strip() not in ("", "nan", "None") for v in vals):
+                rows.append({"Specification": label, **{
+                    f"Vehicle {i+1}": (f"{v:,.0f}" if isinstance(v, (int, float)) and pd.notna(v) else str(v) if pd.notna(v) else "—")
+                    for i, v in enumerate(vals)
+                }})
+        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+        price_chart = pd.DataFrame({
+            "Vehicle": [x.get("car", f"Vehicle {i+1}") for i, x in enumerate(selected)],
+            "Price": [pd.to_numeric(x.get("price"), errors="coerce") for x in selected],
+        }).dropna()
+        if not price_chart.empty:
+            fig = px.bar(price_chart, x="Vehicle", y="Price", text_auto=",.0f",
+                         title=f"Price comparison ({currency})")
+            fig.update_layout(height=350, margin=dict(l=0, r=0, t=45, b=0))
+            st.plotly_chart(fig, use_container_width=True)
+
+    with tab_market:
+        st.subheader("Similar listings in the market")
+        anchor_options = [f"{i+1}. {x.get('car', 'Vehicle')} — {x.get('site', '')}" for i, x in enumerate(selected)]
+        anchor_idx = st.selectbox("Compare market listings against", range(len(selected)),
+                                  format_func=lambda i: anchor_options[i],
+                                  key=f"{dataset_kind}_market_anchor")
+        anchor = selected[anchor_idx]
+        candidates = df.copy()
+        candidates = candidates[
+            candidates["make"].fillna("").astype(str).str.casefold().eq(str(anchor.get("make", "")).casefold())
+            & candidates["model"].fillna("").astype(str).str.casefold().eq(str(anchor.get("model", "")).casefold())
+        ]
+        anchor_year = pd.to_numeric(pd.Series([anchor.get("year")]), errors="coerce").iloc[0]
+        if pd.notna(anchor_year) and "year" in candidates:
+            candidates = candidates[pd.to_numeric(candidates["year"], errors="coerce").between(anchor_year - 1, anchor_year + 1)]
+        candidates = candidates[candidates["_key"].astype(str) != str(anchor.get("_key"))]
+        if "ad_status" in candidates:
+            candidates = candidates[candidates["ad_status"].astype(str).str.casefold().eq("active")]
+        candidates = candidates.sort_values("last_seen_at", ascending=False).drop_duplicates("_key")
+        if candidates.empty:
+            st.info("No similar active listings match this make, model and year range in the current filtered results.")
+        else:
+            st.caption("Matching rule: same make and model, model year within ±1 year, active ads only. "
+                       "Results also respect the filters currently selected in the sidebar.")
+            market_cols = [c for c in [
+                "image_1", "car", "year", "trim", "site", "market", "price",
+                "mileage_km", "seller_name", "url"
+            ] if c in candidates.columns]
+            st.dataframe(
+                candidates[market_cols].head(200), hide_index=True, use_container_width=True,
+                column_config={
+                    "image_1": st.column_config.ImageColumn("Photo", width="small"),
+                    "price": st.column_config.NumberColumn(f"Price ({currency})", format="%,.0f"),
+                    "mileage_km": st.column_config.NumberColumn("Mileage (km)", format="%,.0f"),
+                    "url": st.column_config.LinkColumn("Ad", display_text="open"),
+                },
+            )
+            st.metric("Similar active listings found", f"{len(candidates):,}")
+            priced = candidates.dropna(subset=["price"])
+            if not priced.empty:
+                median_market = priced["price"].median()
+                anchor_price = pd.to_numeric(pd.Series([anchor.get("price")]), errors="coerce").iloc[0]
+                m1, m2 = st.columns(2)
+                m1.metric("Market median price", money_formatter(median_market))
+                if pd.notna(anchor_price) and median_market > 0:
+                    m2.metric("Selected vehicle vs market median",
+                              f"{(anchor_price / median_market - 1) * 100:+.1f}%",
+                              help="Positive means the selected listing is priced above the matching market median.")
+
 
 def secret(name):
     try:
@@ -929,6 +1062,28 @@ def render(DS):
                     st.link_button("Open the ad on the site ↗", car["url"], width="stretch")
             with t2:
                 is_fav = (car["_key"] in favs or str(car.get("_legacy_key", "") or "") in favs)
+                compare_keys = {str(x.get("_key")) for x in st.session_state.compare_cars
+                                if x.get("dataset") == K}
+                already_compared = str(car["_key"]) in compare_keys
+                if st.button(
+                    "✓ Added to comparison" if already_compared else "⚖️ Add to Compare",
+                    key=f"{K}_compare_{re.sub(r'[^a-zA-Z0-9_-]', '_', str(car['_key']))}",
+                    disabled=already_compared,
+                    use_container_width=True,
+                ):
+                    if len(st.session_state.compare_cars) >= MAX_COMPARE:
+                        st.warning(f"You can compare up to {MAX_COMPARE} vehicles.")
+                    elif st.session_state.compare_cars and any(
+                        x.get("dataset") != K for x in st.session_state.compare_cars
+                    ):
+                        st.warning("Clear the current comparison before selecting vehicles from another dataset.")
+                    else:
+                        saved = car.to_dict()
+                        saved["dataset"] = K
+                        saved["currency"] = CUR
+                        st.session_state.compare_cars.append(saved)
+                        st.rerun()
+
                 if st.button("⭐ Remove from favourites" if is_fav else "⭐ Add to favourites",
                              key=f"{K}_{fav_user}_togfav"):
                     try:
@@ -994,6 +1149,29 @@ def render(DS):
 
     # Favourites are shown through the All cars / Favorites only selector
     # above the main Cars table, so the dashboard keeps a single listings table.
+
+    # Comparison View replaces the analytics below while keeping the same dashboard page.
+    if st.session_state.show_comparison:
+        _comparison_view(df, daily, K, CUR, money)
+        return
+
+    # Comparison tray: shown within Vehicle Explorer and hidden in Comparison View.
+    if st.session_state.compare_cars:
+        st.divider()
+        tray_cols = st.columns([3, 1, 1, 1])
+        tray_cols[0].markdown(
+            f"**⚖️ Comparison tray · {len(st.session_state.compare_cars)}/{MAX_COMPARE} vehicles**"
+        )
+        tray_cols[0].caption(" · ".join(x.get("car", "Vehicle") for x in st.session_state.compare_cars))
+        if tray_cols[1].button("Clear all", key=f"{K}_compare_clear"):
+            st.session_state.compare_cars = []
+            st.rerun()
+        if tray_cols[2].button("Compare selected", type="primary",
+                               disabled=len(st.session_state.compare_cars) < 2,
+                               key=f"{K}_compare_open"):
+            st.session_state.show_comparison = True
+            st.rerun()
+        tray_cols[3].caption("Select 2–4 cars")
 
     # ------------------------------------------------------------------ price changes per ad
     def last_changes(daily, df):
