@@ -675,15 +675,26 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         left, right = st.columns([3, 2], gap="large")
         with left:
             st.subheader(chart_title)
-            fig = px.bar(
-                summary, x=group_field, y="median_price",
-                color=group_field, text_auto=",.0f",
+            fig = px.line(
+                summary,
+                x=group_field,
+                y="median_price",
+                markers=True,
+                text="median_price",
                 hover_data=["listings", "min_price", "max_price"],
             )
+            fig.update_traces(
+                texttemplate="%{y:,.0f}",
+                textposition="top center",
+                line=dict(width=3),
+                marker=dict(size=10),
+            )
             fig.update_layout(
-                height=390, showlegend=False,
-                margin=dict(l=0, r=0, t=20, b=0),
-                xaxis_title=None, yaxis_title=f"Median price ({currency})",
+                height=390,
+                showlegend=False,
+                margin=dict(l=0, r=0, t=35, b=0),
+                xaxis_title=None,
+                yaxis_title=f"Median price ({currency})",
             )
             st.plotly_chart(fig, use_container_width=True)
         with right:
