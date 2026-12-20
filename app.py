@@ -478,16 +478,43 @@ def render_model_comparison(df, daily, dataset_kind, currency):
     requiring users to open individual listings.
     """
     st.divider()
-    with st.expander("⚖️ Model & Market Comparison", expanded=False):
+    with st.expander("Model & Market Comparison", expanded=False):
         st.markdown(
             "Compare clean Make/Model combinations, or compare the same model "
             "across listing websites. No need to select individual cars."
         )
         st.caption(
-            "This comparison uses the listings that remain after applying the "
-            "dashboard filters in the sidebar. Clear those filters to compare "
-            "the wider dataset."
+            "Only Clean Make + Clean Model combinations listed on every website "
+            "in this dataset are included. The comparison is independent of the "
+            "main sidebar filters."
         )
+
+        if "site" not in df.columns:
+            st.warning("Website information is not available in this dataset.")
+            return
+        all_sites = sorted(x for x in df["site"].dropna().astype(str).unique() if x)
+        if len(all_sites) < 2:
+            st.warning("This dataset does not contain at least two websites to compare.")
+            return
+
+        # Keep only Clean Make + Clean Model pairs that exist on every website.
+        pair_sites = (
+            df.dropna(subset=["make", "model"])
+            .assign(
+                make=lambda x: x["make"].astype(str).str.strip(),
+                model=lambda x: x["model"].astype(str).str.strip(),
+                site=lambda x: x["site"].astype(str).str.strip(),
+            )
+            .groupby(["make", "model"])["site"].nunique()
+        )
+        common_pairs = set(pair_sites[pair_sites == len(all_sites)].index)
+        if not common_pairs:
+            st.info("No Clean Make + Clean Model combinations are currently listed on both websites.")
+            return
+
+        df = df[
+            df.apply(lambda row: (str(row["make"]).strip(), str(row["model"]).strip()) in common_pairs, axis=1)
+        ].copy()
 
         available_makes = sorted(
             x for x in df["make"].dropna().astype(str).str.strip().unique() if x
@@ -544,34 +571,63 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 key=f"{dataset_kind}_compare_years",
             )
         with f2:
-            site_options = sorted(
-                x for x in scoped.get("site", pd.Series("", index=scoped.index))
-                .dropna().astype(str).unique() if x
-            )
-            selected_sites = st.multiselect(
-                "Websites (optional)", site_options,
-                key=f"{dataset_kind}_compare_sites",
-            )
-        with f3:
             market_options = sorted(x for x in scoped["market"].dropna().astype(str).unique() if x)
             selected_markets = st.multiselect(
                 "Markets (optional)", market_options,
                 key=f"{dataset_kind}_compare_markets",
             )
+        mileage_values = pd.to_numeric(scoped.get("mileage_km"), errors="coerce") if "mileage_km" in scoped.columns else pd.Series(dtype=float)
+        mileage_values = mileage_values.dropna()
+        mileage_range = None
+        with f3:
+            if not mileage_values.empty:
+                mileage_min = int(mileage_values.min())
+                mileage_max = int(mileage_values.max())
+                if mileage_min < mileage_max:
+                    mileage_range = st.slider(
+                        "Mileage (km)", min_value=mileage_min, max_value=mileage_max,
+                        value=(mileage_min, mileage_max), step=max(1, int((mileage_max - mileage_min) / 2000)),
+                        key=f"{dataset_kind}_compare_mileage",
+                    )
+                else:
+                    st.caption(f"Mileage: {mileage_min:,} km")
+            else:
+                st.caption("Mileage data unavailable")
 
         if selected_years:
             scoped = scoped[pd.to_numeric(scoped["year"], errors="coerce").isin(selected_years)]
-        if selected_sites:
-            scoped = scoped[scoped["site"].astype(str).isin(selected_sites)]
         if selected_markets:
             scoped = scoped[scoped["market"].astype(str).isin(selected_markets)]
+        if mileage_range is not None:
+            mileage_numeric = pd.to_numeric(scoped["mileage_km"], errors="coerce")
+            scoped = scoped[mileage_numeric.between(mileage_range[0], mileage_range[1])]
 
         # Latest record per ad: repeated historical snapshots must not inflate
         # listing counts or distort current market medians.
         current = scoped.sort_values("last_seen_at").drop_duplicates("_key", keep="last")
         current = current[current["price"].notna() & (current["price"] > 0)].copy()
+
+        # If a year is selected, require each Make/Model/Year combination to
+        # exist on every website too (not merely somewhere in the model history).
+        required_group = ["make", "model"] + (["year"] if selected_years else [])
+        current["_year_key"] = pd.to_numeric(current["year"], errors="coerce")
+        if selected_years:
+            site_counts = current.groupby(required_group)["site"].nunique()
+            complete_groups = set(site_counts[site_counts == len(all_sites)].index)
+            if complete_groups:
+                idx = pd.MultiIndex.from_frame(current[required_group])
+                current = current[idx.isin(complete_groups)].copy()
+            else:
+                current = current.iloc[0:0].copy()
+        else:
+            site_counts = current.groupby(["make", "model"])["site"].nunique()
+            complete_pairs = set(site_counts[site_counts == len(all_sites)].index)
+            current = current[
+                current.apply(lambda row: (row["make"], row["model"]) in complete_pairs, axis=1)
+            ].copy()
+
         if current.empty:
-            st.info("No priced listings match these selections.")
+            st.info("No priced Make/Model combinations have listings on every website for the selected filters.")
             return
 
         current["model_label"] = (
@@ -581,8 +637,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         ).str.replace(r"\s+", " ", regex=True).str.strip()
 
         st.caption(
-            f"Based on {len(current):,} unique priced listings. "
-            "Each ad is counted once, using its latest available listing record."
+            f"Showing {len(current):,} unique priced listings across {len(all_sites)} websites "
+            f"({', '.join(all_sites)}). Only models present on every website are included; "
+            "each ad is counted once using its latest listing record."
         )
 
         if comparison_type == "Compare one model across websites":
@@ -688,6 +745,40 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                         xaxis_title=None,
                     )
                     st.plotly_chart(trend_fig, use_container_width=True)
+
+                # Count each unique listing once per month and website.
+                # `monthly_listing` already keeps only the last snapshot for
+                # each listing/month, preventing repeated snapshots inflating counts.
+                monthly_counts = (
+                    monthly_listing.groupby(["month", "site"], as_index=False)
+                    .agg(listings_count=("_key", "nunique"))
+                )
+                if not monthly_counts.empty:
+                    st.subheader("Monthly number of cars listed by website")
+                    count_fig = px.line(
+                        monthly_counts,
+                        x="month",
+                        y="listings_count",
+                        color="site",
+                        markers=True,
+                        text="listings_count",
+                    )
+                    count_fig.update_traces(
+                        textposition="top center",
+                        hovertemplate=(
+                            "Website: %{fullData.name}<br>"
+                            "Month: %{x|%b %Y}<br>"
+                            "Listed cars: %{y:,}<extra></extra>"
+                        ),
+                    )
+                    count_fig.update_layout(
+                        height=350,
+                        margin=dict(l=0, r=0, t=20, b=0),
+                        yaxis_title="Number of unique listed cars",
+                        xaxis_title=None,
+                        legend_title="Website",
+                    )
+                    st.plotly_chart(count_fig, use_container_width=True)
         else:
             st.caption(
                 "Tip: choose multiple Clean Models to compare different models. "
@@ -817,6 +908,10 @@ def render(DS):
     FX = RATES.get(CUR, 1.0)
     df = df.assign(price=df["price"] * FX)
     daily = daily.assign(price=daily["price"] * FX)
+    # Keep an unfiltered copy for cross-website comparison. The comparison
+    # must not accidentally hide one website because of the main sidebar.
+    comparison_df = df.copy()
+    comparison_daily = daily.copy()
     # each ad's first vs last price over its whole history (before any filter)
     span_px = daily.dropna(subset=["price"]).sort_values("day").groupby("_key")["price"].agg(["first", "last"])
     diff_px = span_px["last"] - span_px["first"]
@@ -1069,9 +1164,6 @@ def render(DS):
 
     st.divider()
 
-    # ------------------------------------------------------------------ model-level comparison
-    render_model_comparison(df, daily, K, CUR)
-
     # ------------------------------------------------------------------ most listed
     c3, c4 = st.columns(2, gap="large")
     with c3:
@@ -1297,6 +1389,9 @@ def render(DS):
                              "change_pct": st.column_config.NumberColumn("Change", format="%+.1f%%"),
                              "changes": st.column_config.NumberColumn("Changes", help="How many times this ad changed price"),
                              "url": st.column_config.LinkColumn("Ad", display_text="open")})
+
+    # ------------------------------------------------------------------ model-level comparison (kept at the bottom of the dashboard)
+    render_model_comparison(comparison_df, comparison_daily, K, CUR)
 
 
 # which dataset: picked at the top of the side panel (its filters show under it)
