@@ -803,79 +803,100 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 },
             )
 
-        # Detailed listings for the selected comparison, accessible from the sidebar.
+        # Show the selected box's listings in a large overlay dialog,
+        # rather than placing the list inside the dashboard's permanent sidebar.
         selected_box_categories = st.session_state.get(
             f"{dataset_kind}_boxplot_selected_categories", []
         )
-        sidebar_source = current.copy()
+        selected_box_source = current.copy()
         if chart_view == "Box plot — price distribution" and selected_box_categories:
-            sidebar_source = sidebar_source[
-                sidebar_source[group_field].astype(str).isin(selected_box_categories)
+            selected_box_source = selected_box_source[
+                selected_box_source[group_field].astype(str).isin(selected_box_categories)
             ].copy()
 
-        with st.sidebar.expander(
-            "Comparison car details",
-            expanded=bool(selected_box_categories and chart_view == "Box plot — price distribution"),
+        if (
+            chart_view == "Box plot — price distribution"
+            and selected_box_categories
         ):
-            if selected_box_categories and chart_view == "Box plot — price distribution":
+            @st.dialog("Cars in selected box", width="large")
+            def show_selected_box_cars():
                 st.caption(
-                    f"Selected box: {', '.join(selected_box_categories)} — "
-                    f"{len(sidebar_source):,} priced listings."
+                    f"Selected: {', '.join(selected_box_categories)} · "
+                    f"{len(selected_box_source):,} priced listings"
                 )
-            else:
-                st.caption(
-                    f"{len(sidebar_source):,} priced listings in this comparison. "
-                    "Click a Box Plot point to narrow the list to its website/model."
+
+                detail_sites = sorted(
+                    selected_box_source["site"].dropna().astype(str).unique()
                 )
-            detail_sites = sorted(sidebar_source["site"].dropna().astype(str).unique())
-            chosen_detail_sites = st.multiselect(
-                "Website",
-                detail_sites,
-                default=detail_sites,
-                key=f"{dataset_kind}_comparison_detail_sites",
-            )
-            detail_df = sidebar_source[sidebar_source["site"].astype(str).isin(chosen_detail_sites)].copy()
-            detail_prices = pd.to_numeric(detail_df["price"], errors="coerce").dropna()
-            if not detail_prices.empty:
-                low_price, high_price = float(detail_prices.min()), float(detail_prices.max())
-                if low_price < high_price:
-                    selected_price_range = st.slider(
-                        f"Price range ({currency})",
-                        min_value=low_price,
-                        max_value=high_price,
-                        value=(low_price, high_price),
-                        key=f"{dataset_kind}_comparison_detail_price",
-                    )
-                    detail_df = detail_df[
-                        pd.to_numeric(detail_df["price"], errors="coerce").between(
-                            selected_price_range[0], selected_price_range[1]
+                chosen_detail_sites = st.multiselect(
+                    "Website",
+                    detail_sites,
+                    default=detail_sites,
+                    key=f"{dataset_kind}_dialog_detail_sites",
+                )
+                detail_df = selected_box_source[
+                    selected_box_source["site"].astype(str).isin(chosen_detail_sites)
+                ].copy()
+
+                detail_prices = pd.to_numeric(
+                    detail_df["price"], errors="coerce"
+                ).dropna()
+                if not detail_prices.empty:
+                    low_price = float(detail_prices.min())
+                    high_price = float(detail_prices.max())
+                    if low_price < high_price:
+                        selected_price_range = st.slider(
+                            f"Price range ({currency})",
+                            min_value=low_price,
+                            max_value=high_price,
+                            value=(low_price, high_price),
+                            key=f"{dataset_kind}_dialog_detail_price",
                         )
+                        detail_df = detail_df[
+                            pd.to_numeric(detail_df["price"], errors="coerce").between(
+                                selected_price_range[0], selected_price_range[1]
+                            )
+                        ]
+
+                detail_columns = [
+                    c for c in [
+                        "year", "make", "model", "trim", "site", "price",
+                        "mileage_km", "seller_name", "url"
                     ]
-            detail_columns = [
-                c for c in ["year", "make", "model", "trim", "site",
-                            "price", "mileage_km", "seller_name", "url"]
-                if c in detail_df.columns
-            ]
-            detail_labels = {
-                "site": "Website",
-                "price": f"Price ({currency})",
-                "mileage_km": "Mileage (km)",
-                "seller_name": "Dealer",
-                "url": "Ad",
-            }
-            detail_display = detail_df[detail_columns].rename(columns=detail_labels)
-            st.caption(f"{len(detail_display):,} cars match the sidebar filters.")
-            st.dataframe(
-                detail_display,
-                hide_index=True,
-                use_container_width=True,
-                height=320,
-                column_config={
-                    f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
-                    "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
-                    "Ad": st.column_config.LinkColumn(display_text="Open ad"),
-                },
-            )
+                    if c in detail_df.columns
+                ]
+                detail_labels = {
+                    "site": "Website",
+                    "price": f"Price ({currency})",
+                    "mileage_km": "Mileage (km)",
+                    "seller_name": "Dealer",
+                    "url": "Ad",
+                }
+                detail_display = detail_df[detail_columns].rename(
+                    columns=detail_labels
+                )
+                st.caption(
+                    f"{len(detail_display):,} cars match the selected filters."
+                )
+                st.dataframe(
+                    detail_display,
+                    hide_index=True,
+                    use_container_width=True,
+                    height=520,
+                    column_config={
+                        f"Price ({currency})": st.column_config.NumberColumn(
+                            format="%,.0f"
+                        ),
+                        "Mileage (km)": st.column_config.NumberColumn(
+                            format="%,.0f"
+                        ),
+                        "Ad": st.column_config.LinkColumn(
+                            display_text="Open ad"
+                        ),
+                    },
+                )
+
+            show_selected_box_cars()
 
         # Price trend is calculated from monthly per-listing observations, then
         # aggregated so repeated snapshots do not count as separate cars.
