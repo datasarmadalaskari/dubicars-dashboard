@@ -712,10 +712,30 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     pointpos=0,
                     marker=dict(size=6, opacity=0.55),
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                box_event = st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key=f"{dataset_kind}_comparison_boxplot",
+                    on_select="rerun",
+                    selection_mode="points",
+                )
+                # Clicking any point in a box selects its whole category
+                # (website or model), so the sidebar can show every car behind it.
+                selected_categories = []
+                try:
+                    selected_categories = list({
+                        str(point.get("x"))
+                        for point in box_event.selection.points
+                        if point.get("x") is not None
+                    })
+                except (AttributeError, TypeError):
+                    selected_categories = []
+
+                if selected_categories:
+                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = selected_categories
                 st.caption(
-                    "The box shows Q1, median and Q3. Whiskers show the spread "
-                    "of non-outlier prices; individual dots represent listings."
+                    "Click any dot in the box plot to show all listings in that "
+                    "website/model in the sidebar."
                 )
             else:
                 # Combo chart: median asking price as bars + listing count as a line.
@@ -784,19 +804,37 @@ def render_model_comparison(df, daily, dataset_kind, currency):
             )
 
         # Detailed listings for the selected comparison, accessible from the sidebar.
-        with st.sidebar.expander("Comparison car details", expanded=False):
-            st.caption(
-                f"{len(current):,} priced listings in this comparison. "
-                "Filter the cars here to inspect individual ads."
-            )
-            detail_sites = sorted(current["site"].dropna().astype(str).unique())
+        selected_box_categories = st.session_state.get(
+            f"{dataset_kind}_boxplot_selected_categories", []
+        )
+        sidebar_source = current.copy()
+        if chart_view == "Box plot — price distribution" and selected_box_categories:
+            sidebar_source = sidebar_source[
+                sidebar_source[group_field].astype(str).isin(selected_box_categories)
+            ].copy()
+
+        with st.sidebar.expander(
+            "Comparison car details",
+            expanded=bool(selected_box_categories and chart_view == "Box plot — price distribution"),
+        ):
+            if selected_box_categories and chart_view == "Box plot — price distribution":
+                st.caption(
+                    f"Selected box: {', '.join(selected_box_categories)} — "
+                    f"{len(sidebar_source):,} priced listings."
+                )
+            else:
+                st.caption(
+                    f"{len(sidebar_source):,} priced listings in this comparison. "
+                    "Click a Box Plot point to narrow the list to its website/model."
+                )
+            detail_sites = sorted(sidebar_source["site"].dropna().astype(str).unique())
             chosen_detail_sites = st.multiselect(
                 "Website",
                 detail_sites,
                 default=detail_sites,
                 key=f"{dataset_kind}_comparison_detail_sites",
             )
-            detail_df = current[current["site"].astype(str).isin(chosen_detail_sites)].copy()
+            detail_df = sidebar_source[sidebar_source["site"].astype(str).isin(chosen_detail_sites)].copy()
             detail_prices = pd.to_numeric(detail_df["price"], errors="coerce").dropna()
             if not detail_prices.empty:
                 low_price, high_price = float(detail_prices.min()), float(detail_prices.max())
