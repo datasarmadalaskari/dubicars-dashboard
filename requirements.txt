@@ -6,3 +6,4 @@ requests
 python-calamine
 gspread
 google-auth
+streamlit-plotly-events
