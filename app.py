@@ -703,19 +703,33 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     points="all",
                     hover_data=box_hover,
                     custom_data=["_key"],
+                    color_discrete_sequence=["#55A6D9", "#E6A15A", "#65B89A", "#A78BDA", "#D97991"],
                 )
+                # Match the dashboard's dark theme and give the distribution
+                # chart a cleaner, less crowded appearance.
                 fig.update_layout(
-                    height=470,
+                    template="plotly_dark",
+                    height=500,
                     showlegend=False,
-                    margin=dict(l=0, r=10, t=25, b=0),
+                    margin=dict(l=18, r=18, t=18, b=28),
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    font=dict(color="#E8E8E8", size=12),
                     xaxis_title=None,
                     yaxis_title=f"Price ({currency})",
+                    hoverlabel=dict(bgcolor="#252525", bordercolor="#555555", font_color="#FFFFFF"),
+                    xaxis=dict(showgrid=False, zeroline=False, tickfont=dict(size=12)),
+                    yaxis=dict(showgrid=True, gridcolor="rgba(180,180,180,0.16)",
+                               zeroline=False, tickformat=",.0f", title_standoff=12),
                 )
                 fig.update_traces(
                     boxmean=True,
-                    jitter=0.28,
+                    jitter=0.18,
                     pointpos=0,
-                    marker=dict(size=6, opacity=0.55),
+                    marker=dict(size=5, opacity=0.32, line=dict(width=0)),
+                    line=dict(width=2),
+                    fillcolor="rgba(90,150,190,0.28)",
+                    selector=dict(type="box"),
                 )
 
                 # Add clear visual markers for Q1, median and Q3. Streamlit's
@@ -742,10 +756,11 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                         name="Quartiles",
                         text=quartile_points["stat_label"],
                         textposition="top center",
+                        textfont=dict(color="#FFD166", size=11),
                         customdata=quartile_points[["category", "stat_label"]].values,
                         marker=dict(
-                            size=16, color="#ffffff",
-                            line=dict(color="#222222", width=2), symbol="diamond",
+                            size=13, color="#FFD166",
+                            line=dict(color="#242424", width=1.5), symbol="diamond",
                         ),
                         hovertemplate="%{text}: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
                     )
