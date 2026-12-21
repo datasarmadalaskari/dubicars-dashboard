@@ -749,20 +749,25 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     quartile_points = pd.DataFrame(
                         quartile_rows, columns=["category", "price_point", "stat_label"]
                     )
+                    # Keep the plot uncluttered: labels used to overlap when
+                    # quartiles were close together. Distinct marker shapes plus
+                    # hover labels make each statistic easier to identify.
+                    quartile_symbols = quartile_points["stat_label"].map({
+                        "Q1": "triangle-down",
+                        "Median": "diamond",
+                        "Q3": "triangle-up",
+                    }).tolist()
                     fig.add_scatter(
                         x=quartile_points["category"],
                         y=quartile_points["price_point"],
-                        mode="markers+text",
+                        mode="markers",
                         name="Quartiles",
-                        text=quartile_points["stat_label"],
-                        textposition="top center",
-                        textfont=dict(color="#FFD166", size=11),
                         customdata=quartile_points[["category", "stat_label"]].values,
                         marker=dict(
-                            size=13, color="#FFD166",
-                            line=dict(color="#242424", width=1.5), symbol="diamond",
+                            size=14, color="#FFD166", symbol=quartile_symbols,
+                            line=dict(color="#242424", width=1.5),
                         ),
-                        hovertemplate="%{text}: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
+                        hovertemplate="<b>%{customdata[1]}</b><br>Price: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
                     )
 
                 # `st.plotly_chart(on_select=...)` only reports selection gestures,
@@ -835,8 +840,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     st.session_state[f"{dataset_kind}_open_boxplot_dialog"] = True
 
                 st.caption(
-                    "Click a Q1 / Median / Q3 diamond to open the matching car list, "
-                    "or click an individual dot to open that car's details."
+                    "Quartile markers: ▼ Q1 (lowest 25%)   ◆ Median   ▲ Q3 (highest 25%). "
+                    "Hover over a marker to see its value; click it to open the matching car list. "
+                    "Click an individual dot to open that car's details."
                 )
                 control_left, control_middle, control_right = st.columns([2, 2, 1])
                 category_options = sorted(current[group_field].dropna().astype(str).unique().tolist())
