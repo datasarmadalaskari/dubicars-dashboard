@@ -11,6 +11,11 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+try:
+    from streamlit_plotly_events import plotly_events
+except ImportError:
+    plotly_events = None
+
 st.set_page_config(page_title="Car Market Dashboard", page_icon="🚗", layout="wide",
                    initial_sidebar_state="expanded")
 
@@ -745,48 +750,66 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                         hovertemplate="%{text}: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
                     )
 
-                # Enable point selection. Clicking a quartile diamond opens its
-                # matching car list; clicking an individual listing dot opens
-                # that car's details.
-                fig.update_layout(clickmode="event+select", dragmode="select")
-                box_event = st.plotly_chart(
-                    fig,
-                    use_container_width=True,
-                    key=f"{dataset_kind}_comparison_boxplot",
-                    on_select="rerun",
-                    selection_mode="points",
-                )
-
+                # `st.plotly_chart(on_select=...)` only reports selection gestures,
+                # not an ordinary single click. Use the click-event component so
+                # clicking a dot or quartile marker is captured as an actual click.
+                fig.update_layout(clickmode="event+select", dragmode="pan")
                 clicked_listing_key = None
                 clicked_category = None
                 clicked_segment = None
-                try:
-                    for point in box_event.selection.points:
-                        custom = point.get("customdata")
-                        if isinstance(custom, dict):
-                            custom_values = list(custom.values())
-                        elif isinstance(custom, (list, tuple)):
-                            custom_values = list(custom)
-                        else:
-                            custom_values = []
+                if plotly_events is not None:
+                    click_events = plotly_events(
+                        fig,
+                        click_event=True,
+                        select_event=False,
+                        hover_event=False,
+                        override_height=470,
+                        key=f"{dataset_kind}_comparison_boxplot_clicks",
+                    )
+                    if click_events:
+                        event = click_events[-1]
+                        curve_number = event.get("curveNumber")
+                        point_number = event.get("pointNumber", event.get("pointIndex"))
+                        event_x = event.get("x")
+                        event_y = event.get("y")
+                        if event_x is not None:
+                            clicked_category = str(event_x)
 
-                        # Quartile diamonds carry [category, Q1/Median/Q3].
-                        if len(custom_values) >= 2 and str(custom_values[1]) in ("Q1", "Median", "Q3"):
-                            clicked_category = str(custom_values[0])
-                            clicked_segment = {
-                                "Q1": "Q1 — lowest 25%",
-                                "Median": "Middle 50% (Q1–Q3)",
-                                "Q3": "Q3 — highest 25%",
-                            }[str(custom_values[1])]
-                        # Individual Plotly Express points carry the listing key.
-                        elif custom_values:
-                            candidate = str(custom_values[0])
-                            if candidate in set(current["_key"].astype(str)):
-                                clicked_listing_key = candidate
-                        if point.get("x") is not None and clicked_category is None:
-                            clicked_category = str(point.get("x"))
-                except (AttributeError, TypeError, ValueError):
-                    pass
+                        # The quartile markers are appended as the final trace.
+                        quartile_trace_index = len(fig.data) - 1 if quartile_rows else -1
+                        if curve_number == quartile_trace_index and point_number is not None:
+                            try:
+                                marker_row = quartile_points.iloc[int(point_number)]
+                                clicked_category = str(marker_row["category"])
+                                clicked_segment = {
+                                    "Q1": "Q1 — lowest 25%",
+                                    "Median": "Middle 50% (Q1–Q3)",
+                                    "Q3": "Q3 — highest 25%",
+                                }.get(str(marker_row["stat_label"]), "All cars")
+                            except (IndexError, ValueError, TypeError):
+                                pass
+                        else:
+                            # Resolve the clicked listing by category and nearest
+                            # displayed price; this also works if the component
+                            # does not return Plotly customdata.
+                            candidates = current[
+                                current[group_field].astype(str).str.strip()
+                                == str(clicked_category).strip()
+                            ].copy()
+                            if not candidates.empty and event_y is not None:
+                                candidates["_click_distance"] = (
+                                    pd.to_numeric(candidates["price"], errors="coerce")
+                                    - float(event_y)
+                                ).abs()
+                                candidates = candidates.sort_values("_click_distance")
+                                clicked_listing_key = str(candidates.iloc[0]["_key"])
+                else:
+                    st.plotly_chart(fig, use_container_width=True,
+                                    key=f"{dataset_kind}_comparison_boxplot_fallback")
+                    st.info(
+                        "لتمكين النقر المباشر على النقاط، أضيفي streamlit-plotly-events "
+                        "إلى requirements.txt ثم أعيدي نشر التطبيق."
+                    )
 
                 if clicked_listing_key:
                     st.session_state[f"{dataset_kind}_clicked_boxplot_car"] = clicked_listing_key
