@@ -737,21 +737,68 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                         name="Quartiles",
                         text=quartile_points["stat_label"],
                         textposition="top center",
+                        customdata=quartile_points[["category", "stat_label"]].values,
                         marker=dict(
-                            size=11, color="#ffffff",
-                            line=dict(color="#222222", width=1.5), symbol="diamond",
+                            size=16, color="#ffffff",
+                            line=dict(color="#222222", width=2), symbol="diamond",
                         ),
-                        hovertemplate="%{text}: %{y:,.0f}<extra></extra>",
+                        hovertemplate="%{text}: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
                     )
 
-                st.plotly_chart(
+                # Enable point selection. Clicking a quartile diamond opens its
+                # matching car list; clicking an individual listing dot opens
+                # that car's details.
+                fig.update_layout(clickmode="event+select", dragmode="select")
+                box_event = st.plotly_chart(
                     fig,
                     use_container_width=True,
                     key=f"{dataset_kind}_comparison_boxplot",
+                    on_select="rerun",
+                    selection_mode="points",
                 )
+
+                clicked_listing_key = None
+                clicked_category = None
+                clicked_segment = None
+                try:
+                    for point in box_event.selection.points:
+                        custom = point.get("customdata")
+                        if isinstance(custom, dict):
+                            custom_values = list(custom.values())
+                        elif isinstance(custom, (list, tuple)):
+                            custom_values = list(custom)
+                        else:
+                            custom_values = []
+
+                        # Quartile diamonds carry [category, Q1/Median/Q3].
+                        if len(custom_values) >= 2 and str(custom_values[1]) in ("Q1", "Median", "Q3"):
+                            clicked_category = str(custom_values[0])
+                            clicked_segment = {
+                                "Q1": "Q1 — lowest 25%",
+                                "Median": "Middle 50% (Q1–Q3)",
+                                "Q3": "Q3 — highest 25%",
+                            }[str(custom_values[1])]
+                        # Individual Plotly Express points carry the listing key.
+                        elif custom_values:
+                            candidate = str(custom_values[0])
+                            if candidate in set(current["_key"].astype(str)):
+                                clicked_listing_key = candidate
+                        if point.get("x") is not None and clicked_category is None:
+                            clicked_category = str(point.get("x"))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+
+                if clicked_listing_key:
+                    st.session_state[f"{dataset_kind}_clicked_boxplot_car"] = clicked_listing_key
+                    st.session_state[f"{dataset_kind}_open_boxplot_car_dialog"] = True
+                elif clicked_category:
+                    st.session_state[f"{dataset_kind}_boxplot_dialog_category"] = clicked_category
+                    st.session_state[f"{dataset_kind}_boxplot_dialog_segment"] = clicked_segment or "All cars"
+                    st.session_state[f"{dataset_kind}_open_boxplot_dialog"] = True
+
                 st.caption(
-                    "To view the cars behind a box, choose the model/website and price segment below. "
-                    "The chart itself is for visualization; use the controls for a reliable selection."
+                    "Click a Q1 / Median / Q3 diamond to open the matching car list, "
+                    "or click an individual dot to open that car's details."
                 )
                 control_left, control_middle, control_right = st.columns([2, 2, 1])
                 category_options = sorted(current[group_field].dropna().astype(str).unique().tolist())
@@ -844,6 +891,49 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     "Median mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
                 },
             )
+
+        # A single listing dot opens the same key facts used in the main car details.
+        if chart_view == "Box plot — price distribution" and st.session_state.get(
+            f"{dataset_kind}_open_boxplot_car_dialog", False
+        ):
+            clicked_key = st.session_state.get(f"{dataset_kind}_clicked_boxplot_car")
+            clicked_rows = current[current["_key"].astype(str) == str(clicked_key)]
+            if not clicked_rows.empty:
+                clicked_car = clicked_rows.iloc[0]
+
+                @st.dialog("Selected car details", width="large")
+                def show_boxplot_car_details(car):
+                    title_parts = [str(car.get(c, "")).strip() for c in ("year", "make", "model", "trim")]
+                    st.subheader(" ".join(part for part in title_parts if part and part.lower() != "nan"))
+                    price_value = car.get("price")
+                    if pd.notna(price_value):
+                        st.markdown(f"### {float(price_value):,.0f} {currency}")
+                    photo = car.get("image_1")
+                    if isinstance(photo, str) and photo.startswith("http"):
+                        st.image(photo, width="stretch")
+                    detail_fields = [
+                        ("Website", "site"), ("Year", "year"), ("Make", "make"),
+                        ("Model", "model"), ("Trim", "trim"), ("Mileage (km)", "mileage_km"),
+                        ("Dealer", "seller_name"), ("City", "city"),
+                        ("Condition", "condition"), ("Fuel", "fuel_type"),
+                        ("Transmission", "transmission"), ("Body type", "body_type"),
+                        ("Regional specs", "regional_specs"),
+                    ]
+                    facts = [(label, str(car[field])) for label, field in detail_fields
+                             if field in car.index and pd.notna(car[field]) and str(car[field]).strip()]
+                    if facts:
+                        st.dataframe(pd.DataFrame(facts, columns=["Detail", "Value"]),
+                                     hide_index=True, use_container_width=True)
+                    description = car.get("description")
+                    if isinstance(description, str) and description.strip():
+                        with st.expander("Ad description"):
+                            st.write(description)
+                    ad_url = car.get("url")
+                    if isinstance(ad_url, str) and ad_url.startswith("http"):
+                        st.link_button("Open original ad", ad_url, use_container_width=True)
+
+                show_boxplot_car_details(clicked_car)
+            st.session_state[f"{dataset_kind}_open_boxplot_car_dialog"] = False
 
         # Show the selected model/website and price segment in a dialog.
         if chart_view == "Box plot — price distribution" and st.session_state.get(
