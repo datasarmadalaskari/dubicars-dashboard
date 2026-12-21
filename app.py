@@ -712,6 +712,46 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     pointpos=0,
                     marker=dict(size=6, opacity=0.55),
                 )
+
+                # Add selectable markers exactly on Q1, median and Q3.
+                # These markers make the statistical lines directly clickable.
+                quartile_rows = []
+                for category, group in current.groupby(group_field, dropna=False):
+                    prices = pd.to_numeric(group["price"], errors="coerce").dropna()
+                    if prices.empty:
+                        continue
+                    q1_value = float(prices.quantile(0.25))
+                    median_value = float(prices.quantile(0.50))
+                    q3_value = float(prices.quantile(0.75))
+                    quartile_rows.extend([
+                        (str(category), q1_value, "Q1 — lowest 25%", "Q1"),
+                        (str(category), median_value, "All cars", "Median"),
+                        (str(category), q3_value, "Q3 — highest 25%", "Q3"),
+                    ])
+
+                if quartile_rows:
+                    quartile_points = pd.DataFrame(
+                        quartile_rows,
+                        columns=["category", "price_point", "segment", "stat_label"],
+                    )
+                    fig.add_scatter(
+                        x=quartile_points["category"],
+                        y=quartile_points["price_point"],
+                        mode="markers",
+                        name="Select quartile",
+                        marker=dict(
+                            size=12,
+                            color="#ffffff",
+                            line=dict(color="#222222", width=1.5),
+                            symbol="diamond",
+                        ),
+                        customdata=quartile_points[["category", "segment", "stat_label"]].values,
+                        hovertemplate=(
+                            "%{customdata[2]}: %{y:,.0f}<br>"
+                            "Click to view matching cars<extra></extra>"
+                        ),
+                    )
+
                 box_event = st.plotly_chart(
                     fig,
                     use_container_width=True,
@@ -722,20 +762,24 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 # Clicking any point in a box selects its whole category
                 # (website or model), so the sidebar can show every car behind it.
                 selected_categories = []
+                selected_segment = "All cars"
                 try:
-                    selected_categories = list(dict.fromkeys(
-                        str(point.get("x"))
-                        for point in box_event.selection.points
-                        if point.get("x") is not None
-                    ))
+                    for point in box_event.selection.points:
+                        custom = point.get("customdata")
+                        if custom is not None and len(custom) >= 3:
+                            selected_categories.append(str(custom[0]))
+                            selected_segment = str(custom[1])
+                        elif point.get("x") is not None:
+                            selected_categories.append(str(point.get("x")))
                 except (AttributeError, TypeError):
                     pass
 
                 if selected_categories:
-                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = selected_categories
+                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = list(dict.fromkeys(selected_categories))
+                    st.session_state[f"{dataset_kind}_boxplot_selected_segment"] = selected_segment
                 st.caption(
-                    "Select a point in a website/model group to see all cars in that group. "
-                    "You can narrow the list afterward by price segment or individual car."
+                    "Click a regular dot to see all cars in that website/model. "
+                    "Click the white diamond on Q1, Median or Q3 to open that price segment."
                 )
             else:
                 # Combo chart: median asking price as bars + listing count as a line.
@@ -838,9 +882,20 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     selected_box_source["site"].astype(str).isin(chosen_detail_sites)
                 ].copy()
 
+                segment_options = [
+                    "All cars", "Q1 — lowest 25%", "Middle 50% (Q1–Q3)", "Q3 — highest 25%"
+                ]
+                clicked_segment = st.session_state.get(
+                    f"{dataset_kind}_boxplot_selected_segment", "All cars"
+                )
+                default_segment_index = (
+                    segment_options.index(clicked_segment)
+                    if clicked_segment in segment_options else 0
+                )
                 quartile_choice = st.selectbox(
                     "Price segment",
-                    ["All cars", "Q1 — lowest 25%", "Middle 50% (Q1–Q3)", "Q3 — highest 25%"],
+                    segment_options,
+                    index=default_segment_index,
                     key=f"{dataset_kind}_dialog_quartile_choice",
                 )
                 if not detail_df.empty and quartile_choice != "All cars":
