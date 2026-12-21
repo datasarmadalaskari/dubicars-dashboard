@@ -722,24 +722,20 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 # Clicking any point in a box selects its whole category
                 # (website or model), so the sidebar can show every car behind it.
                 selected_categories = []
-                selected_listing_keys = []
                 try:
-                    for point in box_event.selection.points:
-                        if point.get("x") is not None:
-                            selected_categories.append(str(point.get("x")))
-                        custom = point.get("customdata")
-                        if custom is not None:
-                            selected_listing_keys.append(str(custom[0]))
-                except (AttributeError, TypeError, IndexError):
+                    selected_categories = list(dict.fromkeys(
+                        str(point.get("x"))
+                        for point in box_event.selection.points
+                        if point.get("x") is not None
+                    ))
+                except (AttributeError, TypeError):
                     pass
 
                 if selected_categories:
-                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = list(dict.fromkeys(selected_categories))
-                if selected_listing_keys:
-                    st.session_state[f"{dataset_kind}_boxplot_selected_keys"] = list(dict.fromkeys(selected_listing_keys))
+                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = selected_categories
                 st.caption(
-                    "Select a dot to inspect that exact car, or use the quartile selector "
-                    "in the details window to view Q1, the middle 50%, or Q3."
+                    "Select a point in a website/model group to see all cars in that group. "
+                    "You can narrow the list afterward by price segment or individual car."
                 )
             else:
                 # Combo chart: median asking price as bars + listing count as a line.
@@ -812,9 +808,6 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         selected_box_categories = st.session_state.get(
             f"{dataset_kind}_boxplot_selected_categories", []
         )
-        selected_box_keys = st.session_state.get(
-            f"{dataset_kind}_boxplot_selected_keys", []
-        )
         selected_box_source = current.copy()
         if chart_view == "Box plot — price distribution" and selected_box_categories:
             selected_box_source = selected_box_source[
@@ -823,7 +816,7 @@ def render_model_comparison(df, daily, dataset_kind, currency):
 
         if (
             chart_view == "Box plot — price distribution"
-            and (selected_box_categories or selected_box_keys)
+            and selected_box_categories
         ):
             @st.dialog("Cars in selected box", width="large")
             def show_selected_box_cars():
@@ -831,35 +824,6 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     f"Selected: {', '.join(selected_box_categories)} · "
                     f"{len(selected_box_source):,} priced listings"
                 )
-
-                # A selected dot means the user wants that exact listing.
-                if selected_box_keys:
-                    exact_car = selected_box_source[
-                        selected_box_source["_key"].astype(str).isin(selected_box_keys)
-                    ].copy()
-                    if not exact_car.empty:
-                        st.markdown("**Selected point — exact car**")
-                        exact_cols = [
-                            c for c in ["year", "make", "model", "trim", "site",
-                                        "price", "mileage_km", "seller_name", "url"]
-                            if c in exact_car.columns
-                        ]
-                        exact_labels = {
-                            "site": "Website", "price": f"Price ({currency})",
-                            "mileage_km": "Mileage (km)", "seller_name": "Dealer",
-                            "url": "Ad",
-                        }
-                        st.dataframe(
-                            exact_car[exact_cols].rename(columns=exact_labels),
-                            hide_index=True,
-                            use_container_width=True,
-                            column_config={
-                                f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
-                                "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
-                                "Ad": st.column_config.LinkColumn(display_text="Open ad"),
-                            },
-                        )
-                    return
 
                 detail_sites = sorted(
                     selected_box_source["site"].dropna().astype(str).unique()
