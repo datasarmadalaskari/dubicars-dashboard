@@ -702,8 +702,6 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 fig.update_layout(
                     height=470,
                     showlegend=False,
-                    clickmode="event+select",
-                    dragmode="select",
                     margin=dict(l=0, r=10, t=25, b=0),
                     xaxis_title=None,
                     yaxis_title=f"Price ({currency})",
@@ -715,86 +713,72 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     marker=dict(size=6, opacity=0.55),
                 )
 
-                # Add selectable markers exactly on Q1, median and Q3.
-                # These markers make the statistical lines directly clickable.
+                # Add clear visual markers for Q1, median and Q3. Streamlit's
+                # native Plotly chart does not reliably return ordinary click
+                # events, so the interactive selectors are placed directly below.
                 quartile_rows = []
                 for category, group in current.groupby(group_field, dropna=False):
                     prices = pd.to_numeric(group["price"], errors="coerce").dropna()
                     if prices.empty:
                         continue
-                    q1_value = float(prices.quantile(0.25))
-                    median_value = float(prices.quantile(0.50))
-                    q3_value = float(prices.quantile(0.75))
                     quartile_rows.extend([
-                        (str(category), q1_value, "Q1 — lowest 25%", "Q1"),
-                        (str(category), median_value, "All cars", "Median"),
-                        (str(category), q3_value, "Q3 — highest 25%", "Q3"),
+                        (str(category), float(prices.quantile(0.25)), "Q1"),
+                        (str(category), float(prices.quantile(0.50)), "Median"),
+                        (str(category), float(prices.quantile(0.75)), "Q3"),
                     ])
-
                 if quartile_rows:
                     quartile_points = pd.DataFrame(
-                        quartile_rows,
-                        columns=["category", "price_point", "segment", "stat_label"],
+                        quartile_rows, columns=["category", "price_point", "stat_label"]
                     )
                     fig.add_scatter(
                         x=quartile_points["category"],
                         y=quartile_points["price_point"],
-                        mode="markers",
-                        name="Select quartile",
+                        mode="markers+text",
+                        name="Quartiles",
+                        text=quartile_points["stat_label"],
+                        textposition="top center",
                         marker=dict(
-                            size=12,
-                            color="#ffffff",
-                            line=dict(color="#222222", width=1.5),
-                            symbol="diamond",
+                            size=11, color="#ffffff",
+                            line=dict(color="#222222", width=1.5), symbol="diamond",
                         ),
-                        customdata=quartile_points[["category", "segment", "stat_label"]].values,
-                        hovertemplate=(
-                            "%{customdata[2]}: %{y:,.0f}<br>"
-                            "Click to view matching cars<extra></extra>"
-                        ),
+                        hovertemplate="%{text}: %{y:,.0f}<extra></extra>",
                     )
 
-                box_event = st.plotly_chart(
+                st.plotly_chart(
                     fig,
                     use_container_width=True,
                     key=f"{dataset_kind}_comparison_boxplot",
-                    on_select="rerun",
-                    selection_mode="points",
                 )
-                # Clicking any point in a box selects its whole category
-                # (website or model), so the sidebar can show every car behind it.
-                selected_categories = []
-                selected_segment = "All cars"
-                try:
-                    for point in box_event.selection.points:
-                        point_x = point.get("x")
-                        if point_x is not None:
-                            selected_categories.append(str(point_x).strip())
-                        custom = point.get("customdata")
-                        if custom is not None:
-                            try:
-                                custom_values = list(custom)
-                            except TypeError:
-                                custom_values = []
-                            if len(custom_values) >= 2:
-                                candidate_segment = str(custom_values[1])
-                                if candidate_segment in [
-                                    "All cars", "Q1 — lowest 25%",
-                                    "Middle 50% (Q1–Q3)", "Q3 — highest 25%"
-                                ]:
-                                    selected_segment = candidate_segment
-                except (AttributeError, TypeError):
-                    pass
-
-                if selected_categories:
-                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = list(dict.fromkeys(selected_categories))
-                    st.session_state[f"{dataset_kind}_boxplot_selected_segment"] = selected_segment
-                    # Apply the clicked quartile immediately when the dialog opens.
-                    st.session_state[f"{dataset_kind}_dialog_quartile_choice"] = selected_segment
                 st.caption(
-                    "Click a regular dot to see all cars in that website/model. "
-                    "Click the white diamond on Q1, Median or Q3 to open that price segment."
+                    "To view the cars behind a box, choose the model/website and price segment below. "
+                    "The chart itself is for visualization; use the controls for a reliable selection."
                 )
+                control_left, control_middle, control_right = st.columns([2, 2, 1])
+                category_options = sorted(current[group_field].dropna().astype(str).unique().tolist())
+                with control_left:
+                    chosen_category = st.selectbox(
+                        "Model / Website",
+                        category_options,
+                        key=f"{dataset_kind}_box_category_choice",
+                    )
+                with control_middle:
+                    chosen_segment = st.selectbox(
+                        "Price segment",
+                        ["All cars", "Q1 — lowest 25%", "Middle 50% (Q1–Q3)", "Q3 — highest 25%"],
+                        key=f"{dataset_kind}_box_segment_choice",
+                    )
+                with control_right:
+                    st.write("")
+                    st.write("")
+                    open_list = st.button(
+                        "Show cars",
+                        key=f"{dataset_kind}_show_box_cars",
+                        use_container_width=True,
+                    )
+                if open_list:
+                    st.session_state[f"{dataset_kind}_boxplot_dialog_category"] = chosen_category
+                    st.session_state[f"{dataset_kind}_boxplot_dialog_segment"] = chosen_segment
+                    st.session_state[f"{dataset_kind}_open_boxplot_dialog"] = True
             else:
                 # Combo chart: median asking price as bars + listing count as a line.
                 # A secondary y-axis keeps USD prices and listing counts readable together.
@@ -861,75 +845,45 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 },
             )
 
-        # Show the selected box's listings in a large overlay dialog,
-        # rather than placing the list inside the dashboard's permanent sidebar.
-        selected_box_categories = st.session_state.get(
-            f"{dataset_kind}_boxplot_selected_categories", []
-        )
-        selected_box_source = current.copy()
-        if chart_view == "Box plot — price distribution" and selected_box_categories:
-            category_values = selected_box_source[group_field].astype(str).str.strip()
-            selected_box_source = selected_box_source[
-                category_values.isin([str(v).strip() for v in selected_box_categories])
+        # Show the selected model/website and price segment in a dialog.
+        if chart_view == "Box plot — price distribution" and st.session_state.get(
+            f"{dataset_kind}_open_boxplot_dialog", False
+        ):
+            dialog_category = st.session_state.get(f"{dataset_kind}_boxplot_dialog_category")
+            dialog_segment = st.session_state.get(f"{dataset_kind}_boxplot_dialog_segment", "All cars")
+            dialog_source = current[
+                current[group_field].astype(str).str.strip() == str(dialog_category).strip()
             ].copy()
 
-        if chart_view == "Box plot — price distribution" and selected_box_categories:
             @st.dialog("Cars in selected box", width="large")
-            def show_selected_box_cars():
-                st.caption(
-                    f"Selected: {', '.join(selected_box_categories)} · "
-                    f"{len(selected_box_source):,} cars"
-                )
-
-                segment_options = [
-                    "All cars",
-                    "Q1 — lowest 25%",
-                    "Middle 50% (Q1–Q3)",
-                    "Q3 — highest 25%",
-                ]
-                quartile_widget_key = f"{dataset_kind}_dialog_quartile_choice"
-                if quartile_widget_key not in st.session_state:
-                    st.session_state[quartile_widget_key] = "All cars"
-                quartile_choice = st.selectbox(
-                    "Price segment",
-                    segment_options,
-                    key=quartile_widget_key,
-                )
-
-                detail_df = selected_box_source.copy()
-                if not detail_df.empty and quartile_choice != "All cars":
+            def show_selected_box_cars(detail_df, segment):
+                st.caption(f"Selected: {dialog_category} · {len(detail_df):,} cars before segment filter")
+                if not detail_df.empty and segment != "All cars":
                     numeric_prices = pd.to_numeric(detail_df["price"], errors="coerce")
                     valid = numeric_prices.notna()
                     q1 = numeric_prices[valid].quantile(0.25)
                     q3 = numeric_prices[valid].quantile(0.75)
-                    if quartile_choice == "Q1 — lowest 25%":
+                    if segment == "Q1 — lowest 25%":
                         detail_df = detail_df[valid & (numeric_prices <= q1)]
-                    elif quartile_choice == "Middle 50% (Q1–Q3)":
+                    elif segment == "Middle 50% (Q1–Q3)":
                         detail_df = detail_df[valid & numeric_prices.between(q1, q3)]
-                    else:
+                    elif segment == "Q3 — highest 25%":
                         detail_df = detail_df[valid & (numeric_prices >= q3)]
 
-                st.caption(f"{len(detail_df):,} cars shown.")
+                st.caption(f"{len(detail_df):,} cars shown · {segment}")
                 detail_columns = [
                     c for c in [
                         "year", "make", "model", "trim", "site", "price",
                         "mileage_km", "seller_name", "url"
-                    ]
-                    if c in detail_df.columns
+                    ] if c in detail_df.columns
                 ]
                 detail_labels = {
-                    "site": "Website",
-                    "price": f"Price ({currency})",
-                    "mileage_km": "Mileage (km)",
-                    "seller_name": "Dealer",
-                    "url": "Ad",
+                    "site": "Website", "price": f"Price ({currency})",
+                    "mileage_km": "Mileage (km)", "seller_name": "Dealer", "url": "Ad",
                 }
                 detail_display = detail_df[detail_columns].rename(columns=detail_labels)
                 st.dataframe(
-                    detail_display,
-                    hide_index=True,
-                    use_container_width=True,
-                    height=560,
+                    detail_display, hide_index=True, use_container_width=True, height=560,
                     column_config={
                         f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
                         "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
@@ -937,7 +891,8 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     },
                 )
 
-            show_selected_box_cars()
+            show_selected_box_cars(dialog_source, dialog_segment)
+            st.session_state[f"{dataset_kind}_open_boxplot_dialog"] = False
 
         # Price trend is calculated from monthly per-listing observations, then
         # aggregated so repeated snapshots do not count as separate cars.
