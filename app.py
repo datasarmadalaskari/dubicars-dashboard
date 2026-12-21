@@ -722,20 +722,24 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 # Clicking any point in a box selects its whole category
                 # (website or model), so the sidebar can show every car behind it.
                 selected_categories = []
+                selected_listing_keys = []
                 try:
-                    selected_categories = list({
-                        str(point.get("x"))
-                        for point in box_event.selection.points
-                        if point.get("x") is not None
-                    })
-                except (AttributeError, TypeError):
-                    selected_categories = []
+                    for point in box_event.selection.points:
+                        if point.get("x") is not None:
+                            selected_categories.append(str(point.get("x")))
+                        custom = point.get("customdata")
+                        if custom is not None:
+                            selected_listing_keys.append(str(custom[0]))
+                except (AttributeError, TypeError, IndexError):
+                    pass
 
                 if selected_categories:
-                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = selected_categories
+                    st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = list(dict.fromkeys(selected_categories))
+                if selected_listing_keys:
+                    st.session_state[f"{dataset_kind}_boxplot_selected_keys"] = list(dict.fromkeys(selected_listing_keys))
                 st.caption(
-                    "Click any dot in the box plot to show all listings in that "
-                    "website/model in the sidebar."
+                    "Select a dot to inspect that exact car, or use the quartile selector "
+                    "in the details window to view Q1, the middle 50%, or Q3."
                 )
             else:
                 # Combo chart: median asking price as bars + listing count as a line.
@@ -808,6 +812,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         selected_box_categories = st.session_state.get(
             f"{dataset_kind}_boxplot_selected_categories", []
         )
+        selected_box_keys = st.session_state.get(
+            f"{dataset_kind}_boxplot_selected_keys", []
+        )
         selected_box_source = current.copy()
         if chart_view == "Box plot — price distribution" and selected_box_categories:
             selected_box_source = selected_box_source[
@@ -816,7 +823,7 @@ def render_model_comparison(df, daily, dataset_kind, currency):
 
         if (
             chart_view == "Box plot — price distribution"
-            and selected_box_categories
+            and (selected_box_categories or selected_box_keys)
         ):
             @st.dialog("Cars in selected box", width="large")
             def show_selected_box_cars():
@@ -824,6 +831,35 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     f"Selected: {', '.join(selected_box_categories)} · "
                     f"{len(selected_box_source):,} priced listings"
                 )
+
+                # A selected dot means the user wants that exact listing.
+                if selected_box_keys:
+                    exact_car = selected_box_source[
+                        selected_box_source["_key"].astype(str).isin(selected_box_keys)
+                    ].copy()
+                    if not exact_car.empty:
+                        st.markdown("**Selected point — exact car**")
+                        exact_cols = [
+                            c for c in ["year", "make", "model", "trim", "site",
+                                        "price", "mileage_km", "seller_name", "url"]
+                            if c in exact_car.columns
+                        ]
+                        exact_labels = {
+                            "site": "Website", "price": f"Price ({currency})",
+                            "mileage_km": "Mileage (km)", "seller_name": "Dealer",
+                            "url": "Ad",
+                        }
+                        st.dataframe(
+                            exact_car[exact_cols].rename(columns=exact_labels),
+                            hide_index=True,
+                            use_container_width=True,
+                            column_config={
+                                f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
+                                "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
+                                "Ad": st.column_config.LinkColumn(display_text="Open ad"),
+                            },
+                        )
+                    return
 
                 detail_sites = sorted(
                     selected_box_source["site"].dropna().astype(str).unique()
@@ -837,6 +873,23 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 detail_df = selected_box_source[
                     selected_box_source["site"].astype(str).isin(chosen_detail_sites)
                 ].copy()
+
+                quartile_choice = st.selectbox(
+                    "Price segment",
+                    ["All cars", "Q1 — lowest 25%", "Middle 50% (Q1–Q3)", "Q3 — highest 25%"],
+                    key=f"{dataset_kind}_dialog_quartile_choice",
+                )
+                if not detail_df.empty and quartile_choice != "All cars":
+                    numeric_prices = pd.to_numeric(detail_df["price"], errors="coerce")
+                    q1 = numeric_prices.quantile(0.25)
+                    median = numeric_prices.quantile(0.50)
+                    q3 = numeric_prices.quantile(0.75)
+                    if quartile_choice == "Q1 — lowest 25%":
+                        detail_df = detail_df[numeric_prices <= q1]
+                    elif quartile_choice == "Middle 50% (Q1–Q3)":
+                        detail_df = detail_df[numeric_prices.between(q1, q3)]
+                    else:
+                        detail_df = detail_df[numeric_prices >= q3]
 
                 detail_prices = pd.to_numeric(
                     detail_df["price"], errors="coerce"
