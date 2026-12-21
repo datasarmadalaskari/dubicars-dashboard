@@ -789,6 +789,8 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 if selected_categories:
                     st.session_state[f"{dataset_kind}_boxplot_selected_categories"] = list(dict.fromkeys(selected_categories))
                     st.session_state[f"{dataset_kind}_boxplot_selected_segment"] = selected_segment
+                    # Apply the clicked quartile immediately when the dialog opens.
+                    st.session_state[f"{dataset_kind}_dialog_quartile_choice"] = selected_segment
                 st.caption(
                     "Click a regular dot to see all cars in that website/model. "
                     "Click the white diamond on Q1, Median or Q3 to open that price segment."
@@ -885,14 +887,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     "Middle 50% (Q1–Q3)",
                     "Q3 — highest 25%",
                 ]
-                clicked_segment = st.session_state.get(
-                    f"{dataset_kind}_boxplot_selected_segment", "All cars"
-                )
                 quartile_widget_key = f"{dataset_kind}_dialog_quartile_choice"
                 if quartile_widget_key not in st.session_state:
-                    st.session_state[quartile_widget_key] = (
-                        clicked_segment if clicked_segment in segment_options else "All cars"
-                    )
+                    st.session_state[quartile_widget_key] = "All cars"
                 quartile_choice = st.selectbox(
                     "Price segment",
                     segment_options,
