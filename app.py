@@ -702,6 +702,8 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 fig.update_layout(
                     height=470,
                     showlegend=False,
+                    clickmode="event+select",
+                    dragmode="select",
                     margin=dict(l=0, r=10, t=25, b=0),
                     xaxis_title=None,
                     yaxis_title=f"Price ({currency})",
@@ -892,23 +894,25 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     segment_options.index(clicked_segment)
                     if clicked_segment in segment_options else 0
                 )
+                quartile_widget_key = f"{dataset_kind}_dialog_quartile_choice"
+                if clicked_segment in segment_options:
+                    st.session_state[quartile_widget_key] = clicked_segment
                 quartile_choice = st.selectbox(
                     "Price segment",
                     segment_options,
-                    index=default_segment_index,
-                    key=f"{dataset_kind}_dialog_quartile_choice",
+                    key=quartile_widget_key,
                 )
                 if not detail_df.empty and quartile_choice != "All cars":
                     numeric_prices = pd.to_numeric(detail_df["price"], errors="coerce")
-                    q1 = numeric_prices.quantile(0.25)
-                    median = numeric_prices.quantile(0.50)
-                    q3 = numeric_prices.quantile(0.75)
+                    valid_price_mask = numeric_prices.notna()
+                    q1 = numeric_prices[valid_price_mask].quantile(0.25)
+                    q3 = numeric_prices[valid_price_mask].quantile(0.75)
                     if quartile_choice == "Q1 — lowest 25%":
-                        detail_df = detail_df[numeric_prices <= q1]
+                        detail_df = detail_df[valid_price_mask & (numeric_prices <= q1)]
                     elif quartile_choice == "Middle 50% (Q1–Q3)":
-                        detail_df = detail_df[numeric_prices.between(q1, q3)]
+                        detail_df = detail_df[valid_price_mask & numeric_prices.between(q1, q3)]
                     else:
-                        detail_df = detail_df[numeric_prices >= q3]
+                        detail_df = detail_df[valid_price_mask & (numeric_prices >= q3)]
 
                 detail_prices = pd.to_numeric(
                     detail_df["price"], errors="coerce"
