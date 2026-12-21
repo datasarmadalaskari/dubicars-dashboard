@@ -1351,7 +1351,11 @@ def render(DS):
         if lc.empty:
             st.info("No ad has changed its price yet.")
         else:
-            cols = ["_key", "car", "site", "seller_name"] + (["url"] if "url" in df.columns else [])
+            vehicle_cols = [
+                c for c in ["year", "make", "model", "trim"]
+                if c in df.columns
+            ]
+            cols = ["_key"] + vehicle_cols + ["site", "seller_name"] + (["url"] if "url" in df.columns else [])
             lc = lc.merge(df[cols], on="_key")
             o1, o2 = st.columns([2, 1])
             order = o1.radio("Sort by", ["Most recent change", "Biggest change %", "Longest at old price"],
@@ -1369,14 +1373,18 @@ def render(DS):
                 lc = lc.reindex(lc["change_pct"].abs().sort_values(ascending=False).index)
             else:
                 lc = lc.sort_values("days_at_old_price", ascending=False)
-            show = ["car"] + (["site"] if len(sites) > 1 else []) + ["seller_name", "old_price", "since", "changed_on", "days_at_old_price",
-                    "new_price", "days_at_new_price", "change_pct", "changes"] + \
-                   (["url"] if "url" in lc.columns else [])
+            show = [c for c in ["year", "make", "model", "trim"] if c in lc.columns]
+            show += (["site"] if len(sites) > 1 else []) + [
+                "seller_name", "old_price", "since", "changed_on", "days_at_old_price",
+                "new_price", "days_at_new_price", "change_pct", "changes"
+            ] + (["url"] if "url" in lc.columns else [])
             st.caption(f"{len(lc):,} ads changed price. Dates are scrape dates: 'changed on' is the first "
                        "scrape that saw the new price. Days at new price = until the ad was last seen.")
             st.dataframe(lc[show], hide_index=True, width="stretch", height=420,
                          column_config={
-                             "car": "Car", "site": "Site", "seller_name": "Dealer",
+                             "year": st.column_config.NumberColumn("Year", format="%d"),
+                             "make": "Make", "model": "Model", "trim": "Trim",
+                             "site": "Site", "seller_name": "Dealer",
                              "old_price": st.column_config.NumberColumn(f"Old price ({CUR})", format="%d"),
                              "since": st.column_config.DateColumn("Since", format="DD MMM YYYY"),
                              "changed_on": st.column_config.DateColumn("Changed on", format="DD MMM YYYY"),
