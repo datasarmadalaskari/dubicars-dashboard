@@ -767,12 +767,22 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 selected_segment = "All cars"
                 try:
                     for point in box_event.selection.points:
+                        point_x = point.get("x")
+                        if point_x is not None:
+                            selected_categories.append(str(point_x).strip())
                         custom = point.get("customdata")
-                        if custom is not None and len(custom) >= 3:
-                            selected_categories.append(str(custom[0]))
-                            selected_segment = str(custom[1])
-                        elif point.get("x") is not None:
-                            selected_categories.append(str(point.get("x")))
+                        if custom is not None:
+                            try:
+                                custom_values = list(custom)
+                            except TypeError:
+                                custom_values = []
+                            if len(custom_values) >= 2:
+                                candidate_segment = str(custom_values[1])
+                                if candidate_segment in [
+                                    "All cars", "Q1 — lowest 25%",
+                                    "Middle 50% (Q1–Q3)", "Q3 — highest 25%"
+                                ]:
+                                    selected_segment = candidate_segment
                 except (AttributeError, TypeError):
                     pass
 
@@ -856,84 +866,53 @@ def render_model_comparison(df, daily, dataset_kind, currency):
         )
         selected_box_source = current.copy()
         if chart_view == "Box plot — price distribution" and selected_box_categories:
+            category_values = selected_box_source[group_field].astype(str).str.strip()
             selected_box_source = selected_box_source[
-                selected_box_source[group_field].astype(str).isin(selected_box_categories)
+                category_values.isin([str(v).strip() for v in selected_box_categories])
             ].copy()
 
-        if (
-            chart_view == "Box plot — price distribution"
-            and selected_box_categories
-        ):
+        if chart_view == "Box plot — price distribution" and selected_box_categories:
             @st.dialog("Cars in selected box", width="large")
             def show_selected_box_cars():
                 st.caption(
                     f"Selected: {', '.join(selected_box_categories)} · "
-                    f"{len(selected_box_source):,} priced listings"
+                    f"{len(selected_box_source):,} cars"
                 )
-
-                detail_sites = sorted(
-                    selected_box_source["site"].dropna().astype(str).unique()
-                )
-                chosen_detail_sites = st.multiselect(
-                    "Website",
-                    detail_sites,
-                    default=detail_sites,
-                    key=f"{dataset_kind}_dialog_detail_sites",
-                )
-                detail_df = selected_box_source[
-                    selected_box_source["site"].astype(str).isin(chosen_detail_sites)
-                ].copy()
 
                 segment_options = [
-                    "All cars", "Q1 — lowest 25%", "Middle 50% (Q1–Q3)", "Q3 — highest 25%"
+                    "All cars",
+                    "Q1 — lowest 25%",
+                    "Middle 50% (Q1–Q3)",
+                    "Q3 — highest 25%",
                 ]
                 clicked_segment = st.session_state.get(
                     f"{dataset_kind}_boxplot_selected_segment", "All cars"
                 )
-                default_segment_index = (
-                    segment_options.index(clicked_segment)
-                    if clicked_segment in segment_options else 0
-                )
                 quartile_widget_key = f"{dataset_kind}_dialog_quartile_choice"
-                if clicked_segment in segment_options:
-                    st.session_state[quartile_widget_key] = clicked_segment
+                if quartile_widget_key not in st.session_state:
+                    st.session_state[quartile_widget_key] = (
+                        clicked_segment if clicked_segment in segment_options else "All cars"
+                    )
                 quartile_choice = st.selectbox(
                     "Price segment",
                     segment_options,
                     key=quartile_widget_key,
                 )
+
+                detail_df = selected_box_source.copy()
                 if not detail_df.empty and quartile_choice != "All cars":
                     numeric_prices = pd.to_numeric(detail_df["price"], errors="coerce")
-                    valid_price_mask = numeric_prices.notna()
-                    q1 = numeric_prices[valid_price_mask].quantile(0.25)
-                    q3 = numeric_prices[valid_price_mask].quantile(0.75)
+                    valid = numeric_prices.notna()
+                    q1 = numeric_prices[valid].quantile(0.25)
+                    q3 = numeric_prices[valid].quantile(0.75)
                     if quartile_choice == "Q1 — lowest 25%":
-                        detail_df = detail_df[valid_price_mask & (numeric_prices <= q1)]
+                        detail_df = detail_df[valid & (numeric_prices <= q1)]
                     elif quartile_choice == "Middle 50% (Q1–Q3)":
-                        detail_df = detail_df[valid_price_mask & numeric_prices.between(q1, q3)]
+                        detail_df = detail_df[valid & numeric_prices.between(q1, q3)]
                     else:
-                        detail_df = detail_df[valid_price_mask & (numeric_prices >= q3)]
+                        detail_df = detail_df[valid & (numeric_prices >= q3)]
 
-                detail_prices = pd.to_numeric(
-                    detail_df["price"], errors="coerce"
-                ).dropna()
-                if not detail_prices.empty:
-                    low_price = float(detail_prices.min())
-                    high_price = float(detail_prices.max())
-                    if low_price < high_price:
-                        selected_price_range = st.slider(
-                            f"Price range ({currency})",
-                            min_value=low_price,
-                            max_value=high_price,
-                            value=(low_price, high_price),
-                            key=f"{dataset_kind}_dialog_detail_price",
-                        )
-                        detail_df = detail_df[
-                            pd.to_numeric(detail_df["price"], errors="coerce").between(
-                                selected_price_range[0], selected_price_range[1]
-                            )
-                        ]
-
+                st.caption(f"{len(detail_df):,} cars shown.")
                 detail_columns = [
                     c for c in [
                         "year", "make", "model", "trim", "site", "price",
@@ -948,27 +927,16 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     "seller_name": "Dealer",
                     "url": "Ad",
                 }
-                detail_display = detail_df[detail_columns].rename(
-                    columns=detail_labels
-                )
-                st.caption(
-                    f"{len(detail_display):,} cars match the selected filters."
-                )
+                detail_display = detail_df[detail_columns].rename(columns=detail_labels)
                 st.dataframe(
                     detail_display,
                     hide_index=True,
                     use_container_width=True,
-                    height=520,
+                    height=560,
                     column_config={
-                        f"Price ({currency})": st.column_config.NumberColumn(
-                            format="%,.0f"
-                        ),
-                        "Mileage (km)": st.column_config.NumberColumn(
-                            format="%,.0f"
-                        ),
-                        "Ad": st.column_config.LinkColumn(
-                            display_text="Open ad"
-                        ),
+                        f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
+                        "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
+                        "Ad": st.column_config.LinkColumn(display_text="Open ad"),
                     },
                 )
 
