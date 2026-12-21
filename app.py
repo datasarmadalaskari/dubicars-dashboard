@@ -901,36 +901,61 @@ def render_model_comparison(df, daily, dataset_kind, currency):
             if not clicked_rows.empty:
                 clicked_car = clicked_rows.iloc[0]
 
-                @st.dialog("Selected car details", width="large")
+                @st.dialog("Car details", width="large")
                 def show_boxplot_car_details(car):
-                    title_parts = [str(car.get(c, "")).strip() for c in ("year", "make", "model", "trim")]
-                    st.subheader(" ".join(part for part in title_parts if part and part.lower() != "nan"))
-                    price_value = car.get("price")
-                    if pd.notna(price_value):
-                        st.markdown(f"### {float(price_value):,.0f} {currency}")
-                    photo = car.get("image_1")
-                    if isinstance(photo, str) and photo.startswith("http"):
-                        st.image(photo, width="stretch")
+                    # Match the main dashboard's car-details layout: key metrics,
+                    # vehicle title, photo, ad link, then the listing facts.
+                    def clean_value(field, fallback=""):
+                        value = car.get(field, fallback)
+                        if pd.isna(value) if not isinstance(value, (list, dict)) else False:
+                            return fallback
+                        value = str(value).strip()
+                        return fallback if value.lower() in ("", "nan", "none", "nat") else value
+
+                    price_value = pd.to_numeric(pd.Series([car.get("price")]), errors="coerce").iloc[0]
+                    mileage_value = pd.to_numeric(pd.Series([car.get("mileage_km")]), errors="coerce").iloc[0]
+                    first_seen = pd.to_datetime(car.get("first_seen_at"), errors="coerce")
+                    days_online = (pd.Timestamp.now().normalize() - first_seen.normalize()).days if pd.notna(first_seen) else 0
+
+                    metric_price = f"{price_value:,.0f}" if pd.notna(price_value) and price_value > 0 else "—"
+                    metric_mileage = f"{mileage_value:,.0f} km" if pd.notna(mileage_value) else "—"
+                    metric_days = f"{max(days_online, 0):,}"
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric(f"Price ({currency})", metric_price)
+                    m2.metric("Mileage", metric_mileage)
+                    m3.metric("Days online", metric_days)
+                    st.divider()
+
+                    title_parts = [clean_value(c) for c in ("make", "model", "trim", "year")]
+                    car_title = " ".join(part for part in title_parts if part)
+                    st.subheader(car_title or clean_value("car", "Car listing"))
+                    status = clean_value("ad_status", "Active")
+                    price_line = f"{metric_price} {currency}" if metric_price != "—" else "Price on request"
+                    st.markdown(f"**{price_line} · {status}**")
+
+                    photo = clean_value("image_1")
+                    if photo.startswith("http"):
+                        st.image(photo, width=460)
+                    ad_url = clean_value("url")
+                    if ad_url.startswith("http"):
+                        st.link_button("Open the ad ↗", ad_url, use_container_width=True)
+
                     detail_fields = [
-                        ("Website", "site"), ("Year", "year"), ("Make", "make"),
-                        ("Model", "model"), ("Trim", "trim"), ("Mileage (km)", "mileage_km"),
+                        ("Make", "make"), ("Model", "model"), ("Year", "year"),
+                        ("Trim", "trim"), ("Condition", "condition"),
+                        ("km", "mileage_km"), ("Specs", "regional_specs"),
+                        ("Body", "body_type"), ("Fuel", "fuel_type"),
+                        ("Transmission", "transmission"), ("Website", "site"),
                         ("Dealer", "seller_name"), ("City", "city"),
-                        ("Condition", "condition"), ("Fuel", "fuel_type"),
-                        ("Transmission", "transmission"), ("Body type", "body_type"),
-                        ("Regional specs", "regional_specs"),
                     ]
-                    facts = [(label, str(car[field])) for label, field in detail_fields
-                             if field in car.index and pd.notna(car[field]) and str(car[field]).strip()]
-                    if facts:
-                        st.dataframe(pd.DataFrame(facts, columns=["Detail", "Value"]),
-                                     hide_index=True, use_container_width=True)
-                    description = car.get("description")
-                    if isinstance(description, str) and description.strip():
+                    for label, field in detail_fields:
+                        value = clean_value(field)
+                        if value:
+                            st.markdown(f"- **{label}:** {value}")
+                    description = clean_value("description")
+                    if description:
                         with st.expander("Ad description"):
                             st.write(description)
-                    ad_url = car.get("url")
-                    if isinstance(ad_url, str) and ad_url.startswith("http"):
-                        st.link_button("Open original ad", ad_url, use_container_width=True)
 
                 show_boxplot_car_details(clicked_car)
             st.session_state[f"{dataset_kind}_open_boxplot_car_dialog"] = False
