@@ -695,16 +695,42 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                                 "site", "seller_name", "price"]
                     if c in current.columns
                 ]
+                # Keep the statistical boxes based on the FULL dataset, but draw only a
+                # representative sample of listing dots. Rendering thousands of SVG
+                # markers plus click-event payloads was making Streamlit sluggish.
                 fig = px.box(
                     current,
                     x=group_field,
                     y="price",
                     color=group_field,
-                    points="all",
-                    hover_data=box_hover,
-                    custom_data=["_key"],
+                    points=False,
                     color_discrete_sequence=["#55A6D9", "#E6A15A", "#65B89A", "#A78BDA", "#D97991"],
                 )
+                box_trace_count = len(fig.data)
+                max_dots_per_group = 350
+                sampled_groups = []
+                for _, listing_group in current.groupby(group_field, dropna=False, sort=False):
+                    priced_group = listing_group[pd.to_numeric(listing_group["price"], errors="coerce").notna()]
+                    if len(priced_group) > max_dots_per_group:
+                        priced_group = priced_group.sample(n=max_dots_per_group, random_state=42)
+                    sampled_groups.append(priced_group)
+                sampled_listings = (
+                    pd.concat(sampled_groups, ignore_index=True)
+                    if sampled_groups else current.iloc[0:0].copy()
+                )
+                if not sampled_listings.empty:
+                    dot_hover = [c for c in ["year", "make", "model", "trim", "site", "price"]
+                                 if c in sampled_listings.columns]
+                    hover_lines = [f"{c}: %{{customdata[{i+1}]}}" for i, c in enumerate(dot_hover)]
+                    fig.add_scattergl(
+                        x=sampled_listings[group_field].astype(str),
+                        y=pd.to_numeric(sampled_listings["price"], errors="coerce"),
+                        mode="markers",
+                        name="Sample listings",
+                        customdata=sampled_listings[["_key"] + dot_hover].astype(str).values,
+                        marker=dict(size=5, color="#B8C7D9", opacity=0.48),
+                        hovertemplate="<b>Car listing</b><br>" + "<br>".join(hover_lines) + "<extra></extra>",
+                    )
                 # Match the dashboard's dark theme and give the distribution
                 # chart a cleaner, less crowded appearance.
                 fig.update_layout(
@@ -724,9 +750,6 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                 )
                 fig.update_traces(
                     boxmean=True,
-                    jitter=0.18,
-                    pointpos=0,
-                    marker=dict(size=5, opacity=0.32, line=dict(width=0)),
                     line=dict(width=2),
                     fillcolor="rgba(90,150,190,0.28)",
                     selector=dict(type="box"),
@@ -749,20 +772,25 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     quartile_points = pd.DataFrame(
                         quartile_rows, columns=["category", "price_point", "stat_label"]
                     )
+                    # Keep the plot uncluttered: labels used to overlap when
+                    # quartiles were close together. Distinct marker shapes plus
+                    # hover labels make each statistic easier to identify.
+                    quartile_symbols = quartile_points["stat_label"].map({
+                        "Q1": "triangle-down",
+                        "Median": "diamond",
+                        "Q3": "triangle-up",
+                    }).tolist()
                     fig.add_scatter(
                         x=quartile_points["category"],
                         y=quartile_points["price_point"],
-                        mode="markers+text",
+                        mode="markers",
                         name="Quartiles",
-                        text=quartile_points["stat_label"],
-                        textposition="top center",
-                        textfont=dict(color="#FFD166", size=11),
                         customdata=quartile_points[["category", "stat_label"]].values,
                         marker=dict(
-                            size=13, color="#FFD166",
-                            line=dict(color="#242424", width=1.5), symbol="diamond",
+                            size=14, color="#FFD166", symbol=quartile_symbols,
+                            line=dict(color="#242424", width=1.5),
                         ),
-                        hovertemplate="%{text}: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
+                        hovertemplate="<b>%{customdata[1]}</b><br>Price: %{y:,.0f}<br>Click to view matching cars<extra></extra>",
                     )
 
                 # `st.plotly_chart(on_select=...)` only reports selection gestures,
@@ -792,6 +820,7 @@ def render_model_comparison(df, daily, dataset_kind, currency):
 
                         # The quartile markers are appended as the final trace.
                         quartile_trace_index = len(fig.data) - 1 if quartile_rows else -1
+                        dots_trace_index = box_trace_count if not sampled_listings.empty else -1
                         if curve_number == quartile_trace_index and point_number is not None:
                             try:
                                 marker_row = quartile_points.iloc[int(point_number)]
@@ -803,21 +832,12 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                                 }.get(str(marker_row["stat_label"]), "All cars")
                             except (IndexError, ValueError, TypeError):
                                 pass
-                        else:
-                            # Resolve the clicked listing by category and nearest
-                            # displayed price; this also works if the component
-                            # does not return Plotly customdata.
-                            candidates = current[
-                                current[group_field].astype(str).str.strip()
-                                == str(clicked_category).strip()
-                            ].copy()
-                            if not candidates.empty and event_y is not None:
-                                candidates["_click_distance"] = (
-                                    pd.to_numeric(candidates["price"], errors="coerce")
-                                    - float(event_y)
-                                ).abs()
-                                candidates = candidates.sort_values("_click_distance")
-                                clicked_listing_key = str(candidates.iloc[0]["_key"])
+                        elif curve_number == dots_trace_index and point_number is not None:
+                            # The dot's customdata maps directly to a real listing.
+                            try:
+                                clicked_listing_key = str(sampled_listings.iloc[int(point_number)]["_key"])
+                            except (IndexError, ValueError, TypeError):
+                                clicked_listing_key = None
                 else:
                     st.plotly_chart(fig, use_container_width=True,
                                     key=f"{dataset_kind}_comparison_boxplot_fallback")
@@ -835,8 +855,9 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     st.session_state[f"{dataset_kind}_open_boxplot_dialog"] = True
 
                 st.caption(
-                    "Click a Q1 / Median / Q3 diamond to open the matching car list, "
-                    "or click an individual dot to open that car's details."
+                    "Quartile markers: ▼ Q1 (lowest 25%)   ◆ Median   ▲ Q3 (highest 25%). "
+                    "Hover over a marker to see its value; click it to open the matching car list. "
+                    "Click an individual dot to open that car's details."
                 )
                 control_left, control_middle, control_right = st.columns([2, 2, 1])
                 category_options = sorted(current[group_field].dropna().astype(str).unique().tolist())
