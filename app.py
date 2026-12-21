@@ -672,50 +672,93 @@ def render_model_comparison(df, daily, dataset_kind, currency):
             summary["median_mileage"] = pd.NA
 
         summary = summary.sort_values("median_price", ascending=True)
+        chart_view = st.radio(
+            "Chart view",
+            ["Median price + listing count", "Box plot — price distribution"],
+            horizontal=True,
+            key=f"{dataset_kind}_comparison_chart_view",
+        )
+
         left, right = st.columns([3, 2], gap="large")
         with left:
             st.subheader(chart_title)
-            # Combo chart: median asking price as bars + listing count as a line.
-            # A secondary y-axis keeps USD prices and listing counts readable together.
-            fig = px.bar(
-                summary,
-                x=group_field,
-                y="median_price",
-                color=group_field,
-                text_auto=",.0f",
-                hover_data=["listings", "min_price", "max_price"],
-            )
-            fig.add_scatter(
-                x=summary[group_field],
-                y=summary["listings"],
-                name="Number of listings",
-                mode="lines+markers+text",
-                text=summary["listings"].map(lambda value: f"{value:,}"),
-                textposition="top center",
-                line=dict(width=3, color="#f4a261"),
-                marker=dict(size=10, color="#f4a261"),
-                yaxis="y2",
-                hovertemplate=(
-                    "Website / Model: %{x}<br>"
-                    "Number of listings: %{y:,}<extra></extra>"
-                ),
-            )
-            fig.update_layout(
-                height=390,
-                showlegend=True,
-                legend=dict(orientation="h", y=1.12, x=0),
-                margin=dict(l=0, r=45, t=45, b=0),
-                xaxis_title=None,
-                yaxis=dict(title=f"Median price ({currency})"),
-                yaxis2=dict(
-                    title="Number of listings",
-                    overlaying="y",
-                    side="right",
-                    showgrid=False,
-                    rangemode="tozero",
-                ),
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            if chart_view == "Box plot — price distribution":
+                # Show every priced listing so users can inspect spread,
+                # quartiles, median, whiskers and individual outlier points.
+                box_hover = [
+                    c for c in ["year", "make", "model", "trim", "mileage_km",
+                                "site", "seller_name", "price"]
+                    if c in current.columns
+                ]
+                fig = px.box(
+                    current,
+                    x=group_field,
+                    y="price",
+                    color=group_field,
+                    points="all",
+                    hover_data=box_hover,
+                    custom_data=["_key"],
+                )
+                fig.update_layout(
+                    height=470,
+                    showlegend=False,
+                    margin=dict(l=0, r=10, t=25, b=0),
+                    xaxis_title=None,
+                    yaxis_title=f"Price ({currency})",
+                )
+                fig.update_traces(
+                    boxmean=True,
+                    jitter=0.28,
+                    pointpos=0,
+                    marker=dict(size=6, opacity=0.55),
+                )
+                st.plotly_chart(fig, use_container_width=True)
+                st.caption(
+                    "The box shows Q1, median and Q3. Whiskers show the spread "
+                    "of non-outlier prices; individual dots represent listings."
+                )
+            else:
+                # Combo chart: median asking price as bars + listing count as a line.
+                # A secondary y-axis keeps USD prices and listing counts readable together.
+                fig = px.bar(
+                    summary,
+                    x=group_field,
+                    y="median_price",
+                    color=group_field,
+                    text_auto=",.0f",
+                    hover_data=["listings", "min_price", "max_price"],
+                )
+                fig.add_scatter(
+                    x=summary[group_field],
+                    y=summary["listings"],
+                    name="Number of listings",
+                    mode="lines+markers+text",
+                    text=summary["listings"].map(lambda value: f"{value:,}"),
+                    textposition="top center",
+                    line=dict(width=3, color="#f4a261"),
+                    marker=dict(size=10, color="#f4a261"),
+                    yaxis="y2",
+                    hovertemplate=(
+                        "Website / Model: %{x}<br>"
+                        "Number of listings: %{y:,}<extra></extra>"
+                    ),
+                )
+                fig.update_layout(
+                    height=390,
+                    showlegend=True,
+                    legend=dict(orientation="h", y=1.12, x=0),
+                    margin=dict(l=0, r=45, t=45, b=0),
+                    xaxis_title=None,
+                    yaxis=dict(title=f"Median price ({currency})"),
+                    yaxis2=dict(
+                        title="Number of listings",
+                        overlaying="y",
+                        side="right",
+                        showgrid=False,
+                        rangemode="tozero",
+                    ),
+                )
+                st.plotly_chart(fig, use_container_width=True)
         with right:
             st.subheader("Market snapshot")
             display_summary = summary.rename(columns={
@@ -737,6 +780,62 @@ def render_model_comparison(df, daily, dataset_kind, currency):
                     "Lowest price": st.column_config.NumberColumn(format="%,.0f"),
                     "Highest price": st.column_config.NumberColumn(format="%,.0f"),
                     "Median mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
+                },
+            )
+
+        # Detailed listings for the selected comparison, accessible from the sidebar.
+        with st.sidebar.expander("Comparison car details", expanded=False):
+            st.caption(
+                f"{len(current):,} priced listings in this comparison. "
+                "Filter the cars here to inspect individual ads."
+            )
+            detail_sites = sorted(current["site"].dropna().astype(str).unique())
+            chosen_detail_sites = st.multiselect(
+                "Website",
+                detail_sites,
+                default=detail_sites,
+                key=f"{dataset_kind}_comparison_detail_sites",
+            )
+            detail_df = current[current["site"].astype(str).isin(chosen_detail_sites)].copy()
+            detail_prices = pd.to_numeric(detail_df["price"], errors="coerce").dropna()
+            if not detail_prices.empty:
+                low_price, high_price = float(detail_prices.min()), float(detail_prices.max())
+                if low_price < high_price:
+                    selected_price_range = st.slider(
+                        f"Price range ({currency})",
+                        min_value=low_price,
+                        max_value=high_price,
+                        value=(low_price, high_price),
+                        key=f"{dataset_kind}_comparison_detail_price",
+                    )
+                    detail_df = detail_df[
+                        pd.to_numeric(detail_df["price"], errors="coerce").between(
+                            selected_price_range[0], selected_price_range[1]
+                        )
+                    ]
+            detail_columns = [
+                c for c in ["year", "make", "model", "trim", "site",
+                            "price", "mileage_km", "seller_name", "url"]
+                if c in detail_df.columns
+            ]
+            detail_labels = {
+                "site": "Website",
+                "price": f"Price ({currency})",
+                "mileage_km": "Mileage (km)",
+                "seller_name": "Dealer",
+                "url": "Ad",
+            }
+            detail_display = detail_df[detail_columns].rename(columns=detail_labels)
+            st.caption(f"{len(detail_display):,} cars match the sidebar filters.")
+            st.dataframe(
+                detail_display,
+                hide_index=True,
+                use_container_width=True,
+                height=320,
+                column_config={
+                    f"Price ({currency})": st.column_config.NumberColumn(format="%,.0f"),
+                    "Mileage (km)": st.column_config.NumberColumn(format="%,.0f"),
+                    "Ad": st.column_config.LinkColumn(display_text="Open ad"),
                 },
             )
 
