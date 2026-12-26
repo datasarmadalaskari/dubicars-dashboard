@@ -143,6 +143,153 @@ def fetch_drive(link):
     return r.content, when
 
 
+@st.cache_data(show_spinner="Loading live data from the cars API...", ttl=900)
+def load_api_dataset(api_base, api_key, kind):
+    """Fetch all pages from the read-only cars API and adapt them to the dashboard schema."""
+    from concurrent.futures import ThreadPoolExecutor
+    import requests
+
+    dataset = "chinese" if kind == "dubicars" else "luxury"
+    headers = {"x-api-key": api_key}
+    base = api_base.rstrip("/")
+
+    def fetch_pages(endpoint, page_size):
+        def get_page(page):
+            response = requests.get(
+                f"{base}/{endpoint}",
+                params={"dataset": dataset, "page": page, "page_size": page_size},
+                headers=headers,
+                timeout=(10, 90),
+            )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload.get("items"), list):
+                raise RuntimeError(f"Unexpected {endpoint} API response")
+            return payload
+
+        first = get_page(1)
+        total_pages = int(first.get("total_pages", 1) or 1)
+        if total_pages <= 1:
+            return first.get("items", [])
+
+        # Keep the request fan-out bounded; the API remains read-only.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            remaining = list(pool.map(get_page, range(2, total_pages + 1)))
+        rows = list(first.get("items", []))
+        for page_data in remaining:
+            rows.extend(page_data.get("items", []))
+        return rows
+
+    listing_rows = fetch_pages("listings", 100)
+    history_rows = fetch_pages("history", 5000)
+    if not listing_rows:
+        raise RuntimeError(f"The {dataset} API returned no listings")
+
+    df = pd.DataFrame(listing_rows)
+    hist = pd.DataFrame(history_rows)
+
+    if kind == "dubicars":
+        df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
+        df["_legacy_key"] = df["listing_id"].astype(str).where(
+            df["source"].astype(str) == "dubicars_ae", ""
+        )
+        site_map = {"dubicars_ae": "DubiCars", "dubizzle_ae": "Dubizzle"}
+        df["site"] = df["source"].map(site_map).fillna(df["source"])
+        df["market"] = "UAE"
+        aed = _num(df["price_aed"]) if "price_aed" in df else pd.Series(index=df.index, dtype=float)
+        usd = _num(df["price_usd"]) if "price_usd" in df else pd.Series(index=df.index, dtype=float)
+        df["price"] = usd.where(usd > 0, aed / PEG)
+        if "_key" not in hist:
+            hist["_key"] = hist["source"].astype(str) + "|" + hist["listing_id"].astype(str)
+        hist_dates = pd.to_datetime(hist["checked_at"], errors="coerce")
+        hist_usd = _num(hist["price_usd"]) if "price_usd" in hist else pd.Series(index=hist.index, dtype=float)
+        hist_aed = _num(hist["price_aed"]) if "price_aed" in hist else pd.Series(index=hist.index, dtype=float)
+        hist_price = hist_usd.where(hist_usd > 0, hist_aed / PEG)
+        rates = {"USD": 1.0, "AED": PEG}
+        source_names = sorted(df["site"].dropna().astype(str).unique())
+        source = " + ".join(source_names)
+    else:
+        df["_key"] = df["source"].astype(str) + "|" + df["listing_id"].astype(str)
+        usd = _num(df["price_usd"]) if "price_usd" in df else pd.Series(index=df.index, dtype=float)
+        df["price"] = usd
+        df["ad_status"] = df.get("status", pd.Series("", index=df.index)).fillna("Active").astype(str).str.strip()
+        df["market"] = df.get("country", pd.Series("", index=df.index)).map(
+            {"CA": "Canada", "AE": "UAE"}
+        ).fillna(df.get("country", pd.Series("", index=df.index)))
+        df["site"] = df["source"].map(
+            {"autotrader_ca": "Autotrader", "dubizzle_ae": "Dubizzle"}
+        ).fillna(df["source"])
+        rates = {
+            "USD": 1.0,
+            "AED": PEG,
+            "CAD": _ratio(_num(df["price_cad"]), usd) or 1.39,
+        }
+        if "_key" not in hist:
+            hid = hist["car_listing_id"] if "car_listing_id" in hist else hist["listing_id"]
+            hist["_key"] = hist["source"].astype(str) + "|" + hid.astype(str)
+        hist_dates = pd.to_datetime(hist["recorded_at"], errors="coerce")
+        cur = hist["currency"].fillna("USD").astype(str).str.upper().map(rates).fillna(1.0)
+        hist_price = _num(hist["price"]) / cur
+        source = " + ".join(sorted({
+            {"autotrader_ca": "Autotrader.ca", "dubizzle_ae": "Dubizzle"}.get(x, x)
+            for x in df["source"].dropna().unique()
+        }))
+
+    status_values = df["ad_status"] if "ad_status" in df else df.get(
+        "status", pd.Series("", index=df.index)
+    )
+    df["ad_status"] = status_values.fillna("").astype(str).str.strip().replace("", "Active")
+    for col in ("first_seen_at", "last_seen_at"):
+        df[col] = pd.to_datetime(
+            df[col] if col in df else pd.Series(pd.NaT, index=df.index), errors="coerce"
+        )
+    df["year"] = _num(df["year"]) if "year" in df else pd.Series(index=df.index, dtype=float)
+    df["seller_name"] = (
+        df["seller_name"].fillna("").astype(str).str.strip()
+        if "seller_name" in df else ""
+    )
+    df = _apply_clean_vehicle_names(df)
+    df["car"] = (
+        df["make"].fillna("").astype(str) + " " +
+        df["model"].fillna("").astype(str) + " " +
+        df["year"].astype("Int64").astype(str)
+    ).str.replace(r"\\s+", " ", regex=True).str.strip()
+
+    h = pd.DataFrame({
+        "_key": hist["_key"].astype(str),
+        "checked_at": hist_dates,
+        "price": hist_price,
+    })
+    h = h.dropna(subset=["checked_at", "price"])
+    h = h[h["price"] > 0]
+
+    # Match the existing workbook pipeline: one price per ad per day, then carry
+    # the last known price forward through the ad's last-seen date.
+    h = h.assign(day=h["checked_at"].dt.normalize()).sort_values("checked_at")
+    h = h.groupby(["_key", "day"])["price"].last().reset_index()
+    idx = df.set_index("_key")
+    end = idx["last_seen_at"].dt.normalize().where(idx["price"].notna())
+    end = end[~end.index.duplicated()]
+    span = h.groupby("_key")["day"].agg(["min", "max"])
+    span["end"] = pd.concat(
+        [span["max"], end.reindex(span.index)], axis=1
+    ).max(axis=1)
+    n = ((span["end"] - span["min"]).dt.days + 1).clip(lower=1).astype(int)
+    grid = pd.DataFrame({
+        "_key": span.index.repeat(n),
+        "day": span["min"].repeat(n).values,
+    })
+    grid["day"] = grid["day"] + pd.to_timedelta(
+        grid.groupby("_key").cumcount(), unit="D"
+    )
+    daily = grid.merge(h, how="left")
+    daily["price"] = daily.groupby("_key")["price"].ffill()
+    daily = daily.merge(
+        df[["_key", "car", "make", "model", "seller_name"]], on="_key"
+    )
+    return df, daily, rates, source
+
+
 def read_sheet(xl, name, cols=None):
     """read one sheet fast (calamine when installed), optionally only some columns"""
     kw = {"usecols": (lambda c: c in cols)} if cols else {}
@@ -1116,22 +1263,30 @@ def render_model_comparison(df, daily, dataset_kind, currency):
 def render(DS):
     # ------------------------------------------------------------------ dataset
     try:
-        link = secret(DS["secret"])
-        if link:
-            content, when = fetch_drive(link)
-            df, daily, RATES, SOURCE = load(content, len(content), DS["kind"])
-            updated = pd.to_datetime(when, errors="coerce", utc=True)
+        api_url = secret("cars_api_url")
+        api_key = secret("cars_api_key")
+        if api_url and api_key:
+            df, daily, RATES, SOURCE = load_api_dataset(api_url, api_key, DS["kind"])
+            updated = None
         else:
-            path = next((p for p in [os.path.join(HERE, DS["file"]),
-                                     os.path.join(HERE, "output", DS["file"]),
-                                     os.path.join(HERE, "..", "output", DS["file"])]
-                         if os.path.exists(p)), None)
-            if not path:
-                st.error(f"No data for this dataset: add **{DS['secret']}** (the Drive link of "
-                         f"{DS['file']}) in the app Secrets.")
-                return
-            df, daily, RATES, SOURCE = load(path, os.path.getmtime(path), DS["kind"])
-            updated = pd.Timestamp(os.path.getmtime(path), unit="s", tz="UTC")
+            link = secret(DS["secret"])
+            if link:
+                content, when = fetch_drive(link)
+                df, daily, RATES, SOURCE = load(content, len(content), DS["kind"])
+                updated = pd.to_datetime(when, errors="coerce", utc=True)
+            else:
+                path = next((p for p in [os.path.join(HERE, DS["file"]),
+                                         os.path.join(HERE, "output", DS["file"]),
+                                         os.path.join(HERE, "..", "output", DS["file"])]
+                             if os.path.exists(p)), None)
+                if not path:
+                    st.error(
+                        "Configure cars_api_url and cars_api_key in Streamlit Secrets "
+                        "to load live data from the Hetzner API."
+                    )
+                    return
+                df, daily, RATES, SOURCE = load(path, os.path.getmtime(path), DS["kind"])
+                updated = pd.Timestamp(os.path.getmtime(path), unit="s", tz="UTC")
     except Exception as e:
         st.error(f"Couldn't load the data: {e}")
         return
@@ -1204,7 +1359,7 @@ def render(DS):
 
     sb.divider()
     CUR = sb.radio("Currency", DS["currencies"], horizontal=True, key=f"{K}_cur")
-    if sb.button("↻ Refresh data", help="Read the latest file from Google Drive now",
+    if sb.button("↻ Refresh data", help="Reload the latest data from the configured API or fallback file",
                  key=f"{K}_refresh", width="stretch"):
         st.cache_data.clear()
         st.rerun()
