@@ -253,7 +253,7 @@ def load_api_dataset(api_base, api_key, kind):
         df["make"].fillna("").astype(str) + " " +
         df["model"].fillna("").astype(str) + " " +
         df["year"].astype("Int64").astype(str)
-    ).str.replace(r"\\s+", " ", regex=True).str.strip()
+    ).str.replace(r"\s+", " ", regex=True).str.strip()
 
     h = pd.DataFrame({
         "_key": hist["_key"].astype(str),
